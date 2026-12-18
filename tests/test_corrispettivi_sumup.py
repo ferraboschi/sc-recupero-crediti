@@ -125,3 +125,31 @@ def test_load_sumup_is_none_without_a_key_and_an_error_when_it_breaks():
     cfg = SimpleNamespace(SUMUP_API_KEY="k", SUMUP_MERCHANT_CODE="")
     assert corr.load_sumup("2026-11", cfg, Broken) == {"error": "chiave SumUp rifiutata (HTTP 401)"}
     assert len(corr.load_sumup("2026-12", cfg, Fine)["items"]) == 1
+
+
+def test_an_unreadable_refund_field_is_never_counted():
+    items = [item("A", "2026-11-04T10:00:00Z", 10.0, refunded_amount="abc"),
+             item("B", "2026-11-04T10:00:00Z", 10.0, refunded_amount="NaN"),
+             item("C", "2026-11-04T10:00:00Z", 10.0, refunded_amount="0.0"),
+             item("D", "2026-11-04T10:00:00Z", 10.0, refunded_amount=None)]
+    got = corr.tally_sumup(items, 2026, 11)
+    assert float(got["days"][4]) == 20.0 and [r["order"] for r in got["review"]] == ["A", "B"]
+
+
+def test_a_next_link_that_brings_nothing_new_stops_at_once():
+    calls = []
+
+    def get(url, params=None, headers=None, timeout=None):
+        calls.append(1)
+        return Resp(data={"items": [item("A", "2026-11-04T10:00:00Z", 1)],
+                          "links": [{"rel": "next", "href": "limit=100&oldest_ref=id-A&order=ascending"}]})
+
+    with pytest.raises(SumupReadError) as e:
+        SumupReader("k", "M1", get=get).fetch(datetime(2026, 11, 1, tzinfo=timezone.utc), datetime(2026, 12, 1, tzinfo=timezone.utc))
+    assert "paginazione" in str(e.value) and len(calls) == 2
+
+    def path_only(url, params=None, headers=None, timeout=None):
+        return Resp(data={"items": [item("A", "2026-11-04T10:00:00Z", 1)], "links": [{"rel": "next", "href": "/v2.1/x/history"}]})
+
+    with pytest.raises(SumupReadError):
+        SumupReader("k", "M1", get=path_only).fetch(datetime(2026, 11, 1, tzinfo=timezone.utc), datetime(2026, 12, 1, tzinfo=timezone.utc))

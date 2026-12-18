@@ -132,9 +132,10 @@ def tally_sumup(items: List[dict], year: int, month: int, tz_name: str = "Europe
         amount = _amount(item.get("amount"))
         if day is not None and (day.year, day.month) != (year, month):
             continue
-        refunded = _amount(item.get("refunded_amount")) or ZERO
+        raw_refunded = item.get("refunded_amount")
+        refunded = ZERO if raw_refunded in (None, "") else _amount(raw_refunded)
         why = None
-        if day is None or amount is None:
+        if day is None or amount is None or refunded is None:
             why = "data o importo non leggibili"
         elif kind != "PAYMENT":
             why = "rimborso o storno su SumUp: da togliere a mano nel giorno giusto"

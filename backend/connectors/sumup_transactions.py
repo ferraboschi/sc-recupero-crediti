@@ -65,7 +65,8 @@ class SumupReader:
         for item in items:
             if not isinstance(item, dict) or item.get("type") != "merchant":
                 continue
-            code = item.get("resource_id") or (item.get("resource") or {}).get("id")
+            resource = item.get("resource")
+            code = item.get("resource_id") or (resource.get("id") if isinstance(resource, dict) else None)
             if isinstance(code, str) and code and code not in codes:
                 codes.append(code)
         if len(codes) != 1 or (data.get("total_count") or 0) > len(items):
@@ -87,22 +88,27 @@ class SumupReader:
             items = data.get("items")
             if not isinstance(items, list):
                 raise SumupReadError("elenco delle transazioni SumUp non leggibile")
+            added = 0
             for item in items:
                 if not isinstance(item, dict):
                     raise SumupReadError("transazione SumUp non leggibile")
                 key = item.get("id") or item.get("transaction_code")
+                if not key:
+                    raise SumupReadError("transazione SumUp senza identificativo")
                 if key in seen:
                     continue
-                if key:
-                    seen.add(key)
+                seen.add(key)
                 out.append(item)
+                added += 1
             nxt = next((link.get("href") for link in (data.get("links") or [])
                         if isinstance(link, dict) and link.get("rel") == "next"), None)
             if not nxt or not items:
                 return out
             query = str(nxt).split("?", 1)[-1]
             following = parse_qsl(query, keep_blank_values=True)
-            if not following or following == params:
+            # Una pagina «successiva» che non porta nulla di nuovo, o un
+            # riferimento che non è una query: ci si ferma, non si gira a vuoto.
+            if not added or "=" not in query or not following:
                 raise SumupReadError("paginazione di SumUp non leggibile")
             # La pagina dopo porta il suo riferimento; il «fino a» del mese resta.
             if not any(k == "newest_time" or k == "newest_ref" for k, _ in following):
