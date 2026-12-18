@@ -162,8 +162,8 @@ def test_report_declares_what_is_missing_and_never_shows_a_zero_for_it():
                                                      "Flatpay", "cassa", "Sumup", "Shopify SSA", "Shopify"]
     assert status == {"paypal": "ok", "stripe": "ok", "satispay": "ok", "shopify": "ok", "paypal_ssa": "missing",
                       "satispay_ssa": "missing", "shopify_ssa": "missing", "sumup": "missing", "flatpay": "missing",
-                      "scalapay_ssa": "missing", "cassa": "missing"}
-    assert not rep["complete"] and rep["missing"] == ["Paypal SSA", "Scalapay SSA", "Satispay SSA", "Flatpay", "cassa", "Sumup",
+                      "scalapay_ssa": "missing", "cassa": "manual"}
+    assert not rep["complete"] and rep["missing"] == ["Paypal SSA", "Scalapay SSA", "Satispay SSA", "Flatpay", "Sumup",
                                                       "Shopify SSA"]
     assert set(rep["totals"]) == {"paypal", "stripe", "satispay", "shopify"} and len(rep["rows"]) == 31
     assert all("sumup" not in r["values"] and "shopify_ssa" not in r["values"] for r in rep["rows"])
@@ -401,3 +401,21 @@ def test_scalapay_on_the_courses_shop_has_its_own_column_and_november_2026_adds_
     assert [(r["day"], r["values"]["scalapay_ssa"]) for r in rep["rows"] if r["values"]["scalapay_ssa"]] == [(5, 490.0), (9, 531.0), (10, 590.0)]
     # Sul negozio del sake il foglio non ha una colonna Scalapay: resta da verificare.
     assert [r["order"] for r in rep["review"]] == ["X"]
+
+
+def test_cash_is_a_hand_filled_column_that_never_makes_the_sheet_incomplete():
+    rep = _report({"sake": {"orders": MARCH + [order("C", tx("Cash on Delivery (COD)", "2026-03-05T09:00:00Z", "20"))]},
+                   "ssa": {"orders": []}})
+    cassa = next(c for c in rep["columns"] if c["key"] == "cassa")
+    assert cassa["status"] == "manual" and "cassa" not in rep["missing"] and "cassa" not in rep["totals"]
+    assert all("cassa" not in r["values"] for r in rep["rows"])
+    assert [(r["order"], "cassa" in r["why"]) for r in rep["review"]] == [("C", True)]
+    # Con tutte le altre fonti lette il prospetto è completo, e la cassa resta dichiarata.
+    for c in rep["columns"]:
+        if c["status"] not in ("ok", "manual"):
+            c["status"] = "ok"
+    rep["complete"], rep["missing"] = True, []
+    mail = corr.compose_email(rep)
+    assert "INCOMPLETO" not in mail["subject"] and "cassa: contanti" in mail["text"]
+    ws = load_workbook(io.BytesIO(corr.to_xlsx(rep)))["mar"]
+    assert "collegate" in ws["A37"].value and ws["I14"].value is None and "cassa" in ws["R2"].value

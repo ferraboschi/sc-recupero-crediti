@@ -6,7 +6,7 @@ LE REGOLE (decise dall'owner il 18/12/2026, verificate sul foglio di marzo
 - Contano gli incassi degli ordini Shopify che NON hanno il tag B2B né B2D:
   le vendite con fattura sono escluse dai corrispettivi.
 - La colonna è il CIRCUITO con cui l'ordine è stato pagato (Shopify Payments,
-  PayPal, Stripe, Satispay); il giorno è quello dell'incasso, in ora italiana.
+  PayPal, Stripe, Satispay; Scalapay sul negozio dei corsi); il giorno è quello dell'incasso, in ora italiana.
 - Un rimborso è un importo negativo nel giorno del rimborso.
 - Importi lordi: così come li ha pagati il cliente.
 - I buoni regalo usati per pagare non sono un incasso (lo è stata la vendita
@@ -15,6 +15,9 @@ LE REGOLE (decise dall'owner il 18/12/2026, verificate sul foglio di marzo
   NON entra nei totali e NON sparisce: finisce nell'elenco «Da verificare».
 - Una fonte non collegata o non leggibile resta VUOTA e dichiarata tale: mai
   uno zero che sembra un dato.
+- «cassa» (contanti) è una colonna A MANO per natura (stato «manual»): resta
+  vuota e lo dice, ma non rende «incompleto» il prospetto — altrimenti
+  l'avviso scatterebbe ogni mese e non direbbe più nulla.
 
 Colonne «corr.sake» / «corr.corsi»: la somma dei circuiti del sake e di
 quelli dei corsi (SSA), come nel foglio.
@@ -168,6 +171,7 @@ def tally_store(orders: List[dict], store: str, year: int, month: int, tz_name: 
             column = mapping.get(gateway)
             if column is None:
                 why = "pagamento manuale (bonifico o altro): non è un incasso di un circuito" if gateway == "manual" \
+                    else "contanti segnati su Shopify: da riportare a mano nella colonna «cassa»" if "cash" in gateway \
                     else "circuito non previsto nel foglio"
                 to_review(order, tx, day, signed, why)
                 continue
@@ -214,7 +218,7 @@ def build_report(month: str, stores: Dict[str, dict], tz_name: str = "Europe/Rom
         for column in columns:
             sources[column] = status
     sources["sumup"] = {"status": "missing", "detail": "non ancora collegato: colonna da compilare a mano"}
-    sources["cassa"] = {"status": "missing", "detail": "contanti: la piattaforma non li vede, colonna da compilare a mano"}
+    sources["cassa"] = {"status": "manual", "detail": "contanti: la piattaforma non li vede, colonna da compilare a mano"}
     flatpay = (uploads or {}).get("flatpay")
     if not flatpay:
         sources["flatpay"] = {"status": "missing",
@@ -246,8 +250,8 @@ def build_report(month: str, stores: Dict[str, dict], tz_name: str = "Europe/Rom
         "columns": [{"key": k, "label": lab, "flow": flow, **sources[k]} for k, lab, flow in COLUMNS],
         "rows": rows, "totals": totals,
         "total": float(sake + corsi), "corr_sake": float(sake), "corr_corsi": float(corsi),
-        "complete": len(ready) == len(COLUMNS),
-        "missing": [lab for k, lab, _ in COLUMNS if k not in ready],
+        "complete": all(s["status"] in ("ok", "manual") for s in sources.values()),
+        "missing": [lab for k, lab, _ in COLUMNS if sources[k]["status"] not in ("ok", "manual")],
         "review": review, "info": info,
         "generated_at": stamp.astimezone(ZoneInfo(tz_name)).strftime("%d/%m/%Y %H:%M"),
     }
@@ -328,7 +332,7 @@ def to_xlsx(report: dict) -> bytes:
         note_row += 1
     ws["A36"] = f"Corrispettivi di {report['label']} — generato il {report['generated_at']} dalla piattaforma Recupero crediti."
     ws["A37"] = ("ATTENZIONE: prospetto INCOMPLETO, mancano: " + ", ".join(report["missing"]) + "."
-                 if not report["complete"] else "Tutte le fonti sono state lette.")
+                 if not report["complete"] else "Tutte le fonti collegate sono state lette.")
     ws["A37"].font = bold
     ws.column_dimensions["A"].width = 5
     for col in list(letters.values()) + [tot_col, sake_col, corsi_col]:
@@ -455,7 +459,8 @@ def compose_email(report: dict) -> dict:
     lines.append(f"Totale: {_eur(report['total'])} — corr.sake {_eur(report['corr_sake'])}, corr.corsi {_eur(report['corr_corsi'])}.")
     if not report["complete"]:
         lines += ["", "ATTENZIONE: il prospetto è INCOMPLETO. Colonne non compilate dalla piattaforma:"]
-        lines += [f"  - {c['label']}: {c['detail']}" for c in report["columns"] if c["status"] != "ok"]
+        lines += [f"  - {c['label']}: {c['detail']}" for c in report["columns"] if c["status"] not in ("ok", "manual")]
+    lines += ["", *[f"{c['label']}: {c['detail']}." for c in report["columns"] if c["status"] == "manual"]]
     if report["review"]:
         lines += ["", f"{len(report['review'])} movimenti non classificati NON sono nei totali: "
                       "sono elencati nel foglio «da verificare»."]
