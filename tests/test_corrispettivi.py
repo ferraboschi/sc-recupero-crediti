@@ -419,3 +419,29 @@ def test_cash_is_a_hand_filled_column_that_never_makes_the_sheet_incomplete():
     assert "INCOMPLETO" not in mail["subject"] and "cassa: contanti" in mail["text"]
     ws = load_workbook(io.BytesIO(corr.to_xlsx(rep)))["mar"]
     assert "collegate" in ws["A37"].value and ws["I14"].value is None and "cassa" in ws["R2"].value
+
+
+def test_the_send_does_not_catch_up_a_past_month_when_switched_on_late(test_db_session):
+    """Acceso il 18: il mese prima NON parte il 19. Vale il 5 e i giorni subito dopo."""
+    from backend.engine import corrispettivi as corr
+
+    class Never:
+        def __init__(self, *a, **k):
+            raise AssertionError("non si deve leggere nulla")
+
+    class M:
+        sent = []
+
+        def send(self, **kw):
+            self.sent.append(kw)
+            return {"id": "x"}
+
+    cfg = SimpleNamespace(CORRISPETTIVI_EMAIL_ENABLED=True, CORRISPETTIVI_EMAIL_DAY=5, CORRISPETTIVI_EMAIL_TO="a@example.com",
+                          CORRISPETTIVI_ALERT_TO="b@example.com", RESEND_API_KEY="k", REMINDER_FROM="x@example.com")
+    for day in (13, 19, 28):
+        out = corr.send_monthly(test_db_session, today=date(2026, 12, day), cfg=cfg, mailer=M(), reader_factory=Never)
+        assert not out["sent"] and "finestra" in out["skipped"]
+        chk = corr.check_sources(test_db_session, today=date(2026, 12, day), cfg=cfg, mailer=M())
+        assert not chk["alerted"] and chk["skipped"] == "finestra dell'invio chiusa"
+    assert not M.sent
+    assert not corr.send_window_closed(date(2026, 12, 12), cfg) and not corr.send_window_closed(date(2026, 12, 5), cfg)

@@ -661,6 +661,14 @@ def recipients(cfg) -> List[str]:
 
 ALERT_KEY = "corrispettivi_alerted"
 ALERT_DAY = 2
+# L'invio automatico vale per il giorno stabilito e, se quel giorno una fonte
+# non risponde, per i giorni subito dopo: non oltre. Acceso a metà mese (o dopo
+# un lungo fermo) NON recupera il mese passato: quello si scarica dalla pagina.
+SEND_WINDOW_DAYS = 7
+
+
+def send_window_closed(today: date, cfg) -> bool:
+    return today.day > int(getattr(cfg, "CORRISPETTIVI_EMAIL_DAY", 5)) + SEND_WINDOW_DAYS
 
 
 def alert_recipients(cfg) -> List[str]:
@@ -692,6 +700,9 @@ def check_sources(session, *, today: Optional[date] = None, cfg=None, mailer=Non
         today = today or italian_today()
         if today.day < ALERT_DAY:
             out["skipped"] = "non è ancora il giorno del controllo"
+            return out
+        if send_window_closed(today, cfg):
+            out["skipped"] = "finestra dell'invio chiusa"
             return out
         month = previous_month(today)
         out["month"] = month
@@ -775,7 +786,8 @@ def compose_email(report: dict) -> dict:
 
 def send_monthly(session, *, today: Optional[date] = None, cfg=None, mailer=None, reader_factory=None,
                  month: Optional[str] = None, report: Optional[dict] = None) -> dict:
-    """Dal giorno 5: manda il prospetto del mese precedente, UNA volta sola
+    """Dal giorno 5 (e per i SEND_WINDOW_DAYS giorni dopo, se una fonte non
+    risponde): manda il prospetto del mese precedente, UNA volta sola
     (ricordata in sync_state). Mai un'eccezione verso lo scheduler."""
     from backend.config import config as default_cfg
     from backend.database import SyncState
@@ -789,6 +801,9 @@ def send_monthly(session, *, today: Optional[date] = None, cfg=None, mailer=None
         today = today or italian_today()
         if month is None and today.day < int(getattr(cfg, "CORRISPETTIVI_EMAIL_DAY", 5)):
             out["skipped"] = "non è ancora il giorno dell'invio"
+            return out
+        if month is None and send_window_closed(today, cfg):
+            out["skipped"] = "finestra dell'invio chiusa: il mese si scarica dalla pagina"
             return out
         month = month or previous_month(today)
         out["month"] = month
