@@ -40,6 +40,13 @@ class Config:
     # App «Recupero Corrispettivi» del Dev Dashboard (sola lettura ordini).
     SHOPIFY_SSA_CLIENT_ID = os.getenv("SHOPIFY_SSA_CLIENT_ID", "").strip()
     SHOPIFY_SSA_CLIENT_SECRET = os.getenv("SHOPIFY_SSA_CLIENT_SECRET", "").strip()
+    # Il collegamento al negozio SSA vede solo gli ordini degli ultimi 60
+    # giorni: un mese che inizia prima non si legge per intero e va DICHIARATO,
+    # non mostrato come zero. 0 = nessun limite.
+    try:
+        SHOPIFY_SSA_HISTORY_DAYS = max(0, int(os.getenv("SHOPIFY_SSA_HISTORY_DAYS", "60")))
+    except ValueError:
+        SHOPIFY_SSA_HISTORY_DAYS = 60
     CORRISPETTIVI_EMAIL_ENABLED = os.getenv("CORRISPETTIVI_EMAIL_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
     # Terminali Flatpay di Sake Company: un file con altri terminali (lo stesso
     # accesso Flatpay vede anche un'altra azienda) viene rifiutato.

@@ -445,3 +445,25 @@ def test_the_send_does_not_catch_up_a_past_month_when_switched_on_late(test_db_s
         assert not chk["alerted"] and chk["skipped"] == "finestra dell'invio chiusa"
     assert not M.sent
     assert not corr.send_window_closed(date(2026, 12, 12), cfg) and not corr.send_window_closed(date(2026, 12, 5), cfg)
+
+
+def test_a_month_older_than_the_ssa_window_is_declared_not_shown_as_zero():
+    class Reader:
+        def __init__(self, *a):
+            pass
+
+        def fetch_orders_updated_since(self, since):
+            return []
+
+        def close(self):
+            pass
+
+    cfg = _cfg(SHOPIFY_SSA_STORE_URL="https://ssa.example", SHOPIFY_SSA_ACCESS_TOKEN="x", SHOPIFY_SSA_HISTORY_DAYS=60)
+    old = corr.load_stores("2026-10", cfg, Reader, today=date(2026, 12, 18))
+    assert "ultimi 60 giorni" in old["ssa"]["error"] and old["sake"] == {"orders": []}
+    rep = corr.build_report("2026-10", old)
+    col = next(c for c in rep["columns"] if c["key"] == "shopify_ssa")
+    assert col["status"] == "error" and "shopify_ssa" not in rep["totals"] and not rep["complete"]
+    # Il mese precedente, al giro del 5 e fino a fine finestra, si legge sempre.
+    assert corr.load_stores("2026-11", cfg, Reader, today=date(2026, 12, 18))["ssa"] == {"orders": []}
+    assert corr.load_stores("2026-12", cfg, Reader, today=date(2027, 1, 12))["ssa"] == {"orders": []}
