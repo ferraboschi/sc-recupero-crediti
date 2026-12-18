@@ -187,6 +187,28 @@ def run_email_jobs():
     }
 
 
+def run_corrispettivi_job():
+    """Invio mensile dei corrispettivi (backend/engine/corrispettivi.py).
+    Non fa mai cadere lo scheduler."""
+    try:
+        from backend.database import get_session_direct
+        from backend.engine.corrispettivi import send_monthly
+        session = get_session_direct()
+    except Exception as e:
+        logger.error(f"Corrispettivi job failed: {type(e).__name__}", exc_info=True)
+        return {"error": type(e).__name__}
+    try:
+        return send_monthly(session)
+    except Exception as e:
+        logger.error(f"Corrispettivi job failed: {type(e).__name__}", exc_info=True)
+        return {"error": type(e).__name__}
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
 def run_reminder_email_catchup():
     """Dopo un riavvio (deploy, cold start) recupera il giro delle 09:15 se è
     saltato, ma solo in orario d'ufficio italiano: idempotente per
@@ -287,6 +309,23 @@ def start_scheduler():
     except Exception as e:
         logger.error(f"Failed to schedule reminder email job: {e}", exc_info=True)
         raise
+
+    # Corrispettivi mensili: ogni mattina alle 08:00 si chiede «c'è un mese
+    # da mandare?». Dal giorno 5 parte quello del mese precedente, una volta
+    # sola: un giorno saltato (riavvio, fonte che non risponde) si recupera
+    # da solo il mattino dopo.
+    try:
+        _scheduler.add_job(
+            run_corrispettivi_job,
+            trigger=CronTrigger(hour=8, minute=0, timezone=config.TIMEZONE),
+            id="corrispettivi_job",
+            name="Corrispettivi del mese precedente (dal giorno 5)",
+            replace_existing=True,
+            max_instances=1,
+            misfire_grace_time=6 * 3600,
+        )
+    except Exception as e:
+        logger.error(f"Failed to schedule corrispettivi job: {e}", exc_info=True)
 
     # Sync al boot (recupero da cold start di Render). LEGGERO (run_hourly_job,
     # senza l'aggancio ordini Shopify che è il passo più lento e CPU-pesante):

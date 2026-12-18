@@ -11,6 +11,7 @@ import Utilizzo from './pages/Utilizzo'
 import Avvocato from './pages/Avvocato'
 import System from './pages/System'
 import EmailInviate from './pages/EmailInviate'
+import Corrispettivi from './pages/Corrispettivi'
 import Login from './pages/Login'
 import SyncStatus from './components/SyncStatus'
 import ReconcileButton from './components/ReconcileButton'
@@ -62,6 +63,13 @@ function IconAvvocato() {
   return (
     <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
       <path strokeLinecap="round" strokeLinejoin="round" d="M12 3v18M7 21h10M5 7h14M12 3l-7 4 2.5 5a3 3 0 01-5 0L9 7m3-4l7 4-2.5 5a3 3 0 005 0L15 7" />
+    </svg>
+  )
+}
+function IconCorrispettivi() {
+  return (
+    <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
+      <path strokeLinecap="round" strokeLinejoin="round" d="M4 5h16v14H4zM4 10h16M4 15h16M9 5v14M15 5v14" />
     </svg>
   )
 }
@@ -138,6 +146,7 @@ export default function App() {
     { path: '/utilizzo', label: 'Utilizzo', icon: <IconUtilizzo />, hint: 'Registro del lavoro' },
     { path: '/avvocato', label: 'Avvocato', icon: <IconAvvocato />, hint: 'Pratiche legali' },
     { path: '/system', label: 'Sistema', icon: <IconSystem />, hint: 'Diagnostica' },
+    { path: '/corrispettivi', label: 'Corrispettivi', icon: <IconCorrispettivi />, hint: 'Incassi del mese' },
   ]
 
   const isActive = (path) => {
@@ -285,6 +294,7 @@ export default function App() {
             <Route path="/avvocato" element={<Avvocato />} />
             <Route path="/system" element={<System />} />
             <Route path="/email-inviate" element={<EmailInviate />} />
+            <Route path="/corrispettivi" element={<Corrispettivi />} />
           </Routes>
         </div>
       </div>
