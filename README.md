@@ -107,6 +107,7 @@ Per setup completo con Nginx + SSL: `sudo bash deploy/setup.sh`
 | `REMINDER_EMAIL_TEST_TO` | Se impostata, tutte le email di promemoria vanno a questo indirizzo |
 | `REMINDER_EMAIL_FROM` / `REMINDER_EMAIL_REPLY_TO` / `REMINDER_EMAIL_BCC` | Mittente, risposte, copia nascosta |
 | `REMINDER_EMAIL_CC` / `REMINDER_AGENT_EMAILS` | Copia visibile (default fatture@) e indirizzi dei commerciali (`Maggioni:mail;Izzo:mail;Scotti:mail`) |
+| `REMINDER_ALERT_TO` | Destinatari INTERNI dell'avviso quando un'email automatica resta ferma dopo il giro (default: Lorenzo e fatture@) |
 | `REMINDER_EMAIL_HOUR` / `REMINDER_EMAIL_MINUTE` | Orario del giro quotidiano (default 09:15 Europe/Rome) |
 | `REMINDER_FOLLOWUP_ENABLED` | `true` accende il secondo avviso email: fattura scaduta da 7 giorni e ancora non pagata dopo il promemoria. Una sola email per cliente: più fatture da sollecitare, o con la scadenza a un giorno di distanza, partono insieme (default: spento, solo anteprima in Sistema) |
 | `FLATPAY_USERNAME` + `FLATPAY_PASSWORD` (+ `FLATPAY_CUSTOMER_ID`) | Utente del portale Flatpay per leggere da soli le vendite del mese (accesso non ufficiale: se non risponde vale il file caricato a mano, altrimenti la colonna lo dichiara) |
