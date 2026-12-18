@@ -38,6 +38,7 @@ def status(session: Session = Depends(get_session)):
         "default_month": corr.previous_month(italian_today()),
         "stores": {name: bool(settings) for name, settings in stores.items()},
         "sumup": bool(config.SUMUP_API_KEY),
+        "flatpay_auto": bool(config.FLATPAY_USERNAME and config.FLATPAY_PASSWORD),
         "email": {
             "enabled": bool(config.CORRISPETTIVI_EMAIL_ENABLED and config.RESEND_API_KEY),
             "day": config.CORRISPETTIVI_EMAIL_DAY,

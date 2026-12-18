@@ -49,6 +49,14 @@ class Config:
     # esercente è facoltativo, senza lo si chiede a SumUp con la chiave.
     SUMUP_API_KEY = os.getenv("SUMUP_API_KEY", "").strip()
     SUMUP_MERCHANT_CODE = os.getenv("SUMUP_MERCHANT_CODE", "").strip()
+    # Flatpay (corrispettivi): un utente del portale, per leggere le vendite
+    # senza il file caricato a mano. Senza, resta il caricamento del file.
+    FLATPAY_USERNAME = os.getenv("FLATPAY_USERNAME", "").strip()
+    FLATPAY_PASSWORD = os.getenv("FLATPAY_PASSWORD", "")
+    FLATPAY_CUSTOMER_ID = os.getenv("FLATPAY_CUSTOMER_ID", "").strip() or "72617"
+    # A chi va l'avviso del giorno 2 se una fonte non è leggibile (vuoto = i
+    # destinatari del prospetto).
+    CORRISPETTIVI_ALERT_TO = os.getenv("CORRISPETTIVI_ALERT_TO", "").strip()
     CORRISPETTIVI_EMAIL_TO = os.getenv("CORRISPETTIVI_EMAIL_TO", "fatture@sakecompany.com")
     _corr_day = os.getenv("CORRISPETTIVI_EMAIL_DAY", "5").strip()
     # Tra 1 e 28: un valore sbagliato non deve né fermare l'avvio né far saltare i mesi corti.

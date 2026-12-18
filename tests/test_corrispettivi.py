@@ -319,7 +319,7 @@ def test_api_report_export_and_status(test_client, monkeypatch):
 def test_scheduler_job_never_raises(monkeypatch):
     from backend import scheduler as sched
     monkeypatch.setattr("backend.database.get_session_direct", lambda: SimpleNamespace(close=lambda: None))
-    monkeypatch.setattr("backend.engine.corrispettivi.send_monthly", lambda session: (_ for _ in ()).throw(RuntimeError("x")))
+    monkeypatch.setattr("backend.engine.corrispettivi.send_monthly", lambda session, **kw: (_ for _ in ()).throw(RuntimeError("x")))
     assert sched.run_corrispettivi_job() == {"error": "RuntimeError"}
 
 
