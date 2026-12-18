@@ -179,7 +179,7 @@ export default function Corrispettivi() {
               <span className="text-xs text-txt-muted">letto il {report.generated_at}</span>
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[1080px] text-xs">
+              <table className="w-full min-w-[1280px] text-xs">
                 <thead className="bg-dark-surface border-b border-dark-border">
                   <tr>
                     <th className="px-3 py-2 text-left font-semibold text-txt-label">Giorno</th>

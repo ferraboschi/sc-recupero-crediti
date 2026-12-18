@@ -158,11 +158,13 @@ def _report(stores, month="2026-03"):
 def test_report_declares_what_is_missing_and_never_shows_a_zero_for_it():
     rep = _report({"sake": {"orders": MARCH}, "ssa": {"missing": True}})
     status = {c["key"]: c["status"] for c in rep["columns"]}
-    assert [c["label"] for c in rep["columns"]] == ["Paypal", "Paypal SSA", "Stripe", "Satispay", "Satispay SSA", "Sumup",
-                                                     "Flatpay", "Shopify SSA", "Shopify"]
+    assert [c["label"] for c in rep["columns"]] == ["Paypal", "Paypal SSA", "Stripe", "Scalapay SSA", "Satispay", "Satispay SSA",
+                                                     "Flatpay", "cassa", "Sumup", "Shopify SSA", "Shopify"]
     assert status == {"paypal": "ok", "stripe": "ok", "satispay": "ok", "shopify": "ok", "paypal_ssa": "missing",
-                      "satispay_ssa": "missing", "shopify_ssa": "missing", "sumup": "missing", "flatpay": "missing"}
-    assert not rep["complete"] and rep["missing"] == ["Paypal SSA", "Satispay SSA", "Sumup", "Flatpay", "Shopify SSA"]
+                      "satispay_ssa": "missing", "shopify_ssa": "missing", "sumup": "missing", "flatpay": "missing",
+                      "scalapay_ssa": "missing", "cassa": "missing"}
+    assert not rep["complete"] and rep["missing"] == ["Paypal SSA", "Scalapay SSA", "Satispay SSA", "Flatpay", "cassa", "Sumup",
+                                                      "Shopify SSA"]
     assert set(rep["totals"]) == {"paypal", "stripe", "satispay", "shopify"} and len(rep["rows"]) == 31
     assert all("sumup" not in r["values"] and "shopify_ssa" not in r["values"] for r in rep["rows"])
     assert rep["rows"][12]["values"] == {"paypal": 487.1, "stripe": 104.7, "satispay": None, "shopify": 319.3}
@@ -189,14 +191,18 @@ def test_xlsx_has_the_shape_of_the_office_sheet():
                    "ssa": {"orders": [order("S1", tx(SP, "2026-03-02T10:00:00Z", "1121"))]}})
     wb = load_workbook(io.BytesIO(corr.to_xlsx(rep)))
     ws = wb["mar"]
-    assert [ws.cell(1, c).value for c in range(2, 12)] == ["Paypal", "Paypal SSA", "Stripe", "Satispay", "Satispay SSA", "Sumup",
-                                                           "Flatpay", "Shopify SSA", "Shopify", "MAR"]
-    assert (ws["M1"].value, ws["N1"].value, ws["O1"].value) == ("corr.sake", "corr.corsi", "note")
-    assert (ws["A14"].value, ws["B14"].value, ws["D14"].value, ws["J14"].value) == (13, 487.1, 104.7, 319.3)
-    assert ws["I3"].value == 1121 and ws["G14"].value is None and ws["E14"].value is None
-    assert ws["K14"].value == "=SUM(B14:J14)" and ws["M14"].value == "=B14+D14+E14+G14+H14+J14" and ws["N14"].value == "=C14+F14+I14"
-    assert ws["B34"].value == "=SUM(B2:B32)" and ws["N34"].value == "=SUM(N2:N32)" and ws["A32"].value == 31
-    assert "INCOMPLETO" in ws["A37"].value and "Sumup" in ws["A37"].value and "Sumup" in ws["O2"].value
+    # La forma è quella del foglio di novembre 2026 dell'amministrazione.
+    assert [ws.cell(1, c).value for c in range(2, 14)] == ["Paypal", "Paypal SSA", "Stripe", "Scalapay SSA", "Satispay",
+                                                           "Satispay SSA", "Flatpay", "cassa", "Sumup", "Shopify SSA", "Shopify",
+                                                           "MAR"]
+    assert (ws["O1"].value, ws["P1"].value, ws["R1"].value) == ("corr.sake", "corr.corsi", "note")
+    assert ws["N1"].value is None and ws["Q1"].value is None
+    assert (ws["A14"].value, ws["B14"].value, ws["D14"].value, ws["L14"].value) == (13, 487.1, 104.7, 319.3)
+    assert ws["K3"].value == 1121 and ws["J14"].value is None and ws["F14"].value is None
+    assert ws["M14"].value == "=SUM(B14:L14)" and ws["O14"].value == "=B14+D14+F14+H14+I14+J14+L14"
+    assert ws["P14"].value == "=C14+E14+G14+K14"
+    assert ws["B34"].value == "=SUM(B2:B32)" and ws["P34"].value == "=SUM(P2:P32)" and ws["A32"].value == 31
+    assert "INCOMPLETO" in ws["A37"].value and "Sumup" in ws["A37"].value and "Flatpay" in ws["R2"].value
     rv = wb["da verificare"]
     assert [c.value for c in rv[2]][:5] == ["Shopify Sake Company", "M", "05/03/2026", "manual", 393.02]
     assert corr._plain("=1+1") == "'=1+1" and corr._plain("SC24524") == "SC24524"
@@ -206,7 +212,7 @@ def test_february_has_its_own_number_of_days():
     rep = _report({"sake": {"orders": []}, "ssa": {"orders": []}}, month="2027-02")
     assert rep["days"] == 28 and len(rep["rows"]) == 28
     ws = load_workbook(io.BytesIO(corr.to_xlsx(rep)))["feb"]
-    assert ws["A29"].value == 28 and ws["A30"].value is None and ws["K29"].value == "=SUM(B29:J29)"
+    assert ws["A29"].value == 28 and ws["A30"].value is None and ws["M29"].value == "=SUM(B29:L29)"
 
 
 # ── Letture e invio ──────────────────────────────────────────────────────
@@ -275,7 +281,7 @@ def test_monthly_email_goes_once_from_day_five_with_the_file(test_db_session):
     assert sent["to"] == ["fatture@sakecompany.com"] and sent["subject"] == "Corrispettivi marzo 2026 (INCOMPLETO)"
     assert "INCOMPLETO" in sent["text"] and "Sumup" in sent["text"] and sent["idempotency_key"] == "corrispettivi-2026-03"
     [(name, content)] = sent["attachments"]
-    assert name == "corrispettivi-2026-03.xlsx" and load_workbook(io.BytesIO(content))["mar"]["J14"].value == 319.3
+    assert name == "corrispettivi-2026-03.xlsx" and load_workbook(io.BytesIO(content))["mar"]["L14"].value == 319.3
     again = corr.send_monthly(test_db_session, today=date(2026, 4, 6), cfg=_cfg(), mailer=mailer, reader_factory=Reader)
     assert again["skipped"] == "già inviato" and len(mailer.sent) == 1
     assert test_db_session.query(SyncState).filter_by(key=corr.SENT_KEY).one().result == {"months": ["2026-03"]}
@@ -379,3 +385,19 @@ def test_a_refused_expiring_token_is_forgotten_and_the_read_retried_once():
     finally:
         mp.undo()
     assert out["ssa"] == {"orders": []} and seen == {"reads": 2, "forgot": 1} and out["sake"] == {"missing": True}
+
+
+def test_scalapay_on_the_courses_shop_has_its_own_column_and_november_2026_adds_up():
+    # Novembre 2026, negozio SSA: i quattro incassi Scalapay letti dal vivo il
+    # 18/12/2026; nel foglio dell'amministrazione «Scalapay SSA» = 1.611,00
+    # (490 il 5, 531 il 9, 590 il 10).
+    ssa = [order("SSA3547", tx("Scalapay", "2026-11-05T10:00:00Z", "490")),
+           order("SSA3550", tx("Scalapay", "2026-11-09T10:00:00Z", "531")),
+           order("SSA3552", tx("Scalapay", "2026-11-10T10:00:00Z", "295")),
+           order("SSA3555", tx("Scalapay", "2026-11-10T11:00:00Z", "295"))]
+    rep = _report({"sake": {"orders": [order("X", tx("Scalapay", "2026-11-06T10:00:00Z", "10"))]}, "ssa": {"orders": ssa}},
+                  month="2026-11")
+    assert rep["totals"]["scalapay_ssa"] == 1611.0 and rep["corr_corsi"] == 1611.0 and rep["corr_sake"] == 0
+    assert [(r["day"], r["values"]["scalapay_ssa"]) for r in rep["rows"] if r["values"]["scalapay_ssa"]] == [(5, 490.0), (9, 531.0), (10, 590.0)]
+    # Sul negozio del sake il foglio non ha una colonna Scalapay: resta da verificare.
+    assert [r["order"] for r in rep["review"]] == ["X"]

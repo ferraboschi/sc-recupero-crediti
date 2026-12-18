@@ -30,15 +30,18 @@ from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
-# (chiave, intestazione del foglio, flusso) — nell'ORDINE del foglio.
+# (chiave, intestazione del foglio, flusso) — nell'ORDINE del foglio di
+# novembre 2026, che l'owner indica come il più completo (18/12/2026).
 COLUMNS: List[Tuple[str, str, str]] = [
     ("paypal", "Paypal", "sake"),
     ("paypal_ssa", "Paypal SSA", "corsi"),
     ("stripe", "Stripe", "sake"),
+    ("scalapay_ssa", "Scalapay SSA", "corsi"),
     ("satispay", "Satispay", "sake"),
     ("satispay_ssa", "Satispay SSA", "corsi"),
-    ("sumup", "Sumup", "sake"),
     ("flatpay", "Flatpay", "sake"),
+    ("cassa", "cassa", "sake"),
+    ("sumup", "Sumup", "sake"),
     ("shopify_ssa", "Shopify SSA", "corsi"),
     ("shopify", "Shopify", "sake"),
 ]
@@ -47,7 +50,8 @@ COLUMN_KEYS = [k for k, _, _ in COLUMNS]
 # Circuito di Shopify → colonna, per negozio.
 STORE_GATEWAYS: Dict[str, Dict[str, str]] = {
     "sake": {"shopify_payments": "shopify", "paypal": "paypal", "stripe": "stripe", "satispay": "satispay"},
-    "ssa": {"shopify_payments": "shopify_ssa", "paypal": "paypal_ssa", "satispay": "satispay_ssa"},
+    "ssa": {"shopify_payments": "shopify_ssa", "paypal": "paypal_ssa", "satispay": "satispay_ssa",
+            "scalapay": "scalapay_ssa"},
 }
 STORE_LABELS = {"sake": "Shopify Sake Company", "ssa": "Shopify SSA"}
 EXCLUDED_ORDER_TAGS = {"b2b", "b2d"}
@@ -210,6 +214,7 @@ def build_report(month: str, stores: Dict[str, dict], tz_name: str = "Europe/Rom
         for column in columns:
             sources[column] = status
     sources["sumup"] = {"status": "missing", "detail": "non ancora collegato: colonna da compilare a mano"}
+    sources["cassa"] = {"status": "missing", "detail": "contanti: la piattaforma non li vede, colonna da compilare a mano"}
     flatpay = (uploads or {}).get("flatpay")
     if not flatpay:
         sources["flatpay"] = {"status": "missing",
@@ -265,8 +270,8 @@ def filename(report: dict) -> str:
 
 def to_xlsx(report: dict) -> bytes:
     """Il foglio del mese nella forma di «corrispettivi SC»: giorni in riga,
-    circuiti in colonna (B–J), totale (K), corr.sake (M), corr.corsi (N), note
-    (O); riga 34 con le somme. Le somme sono FORMULE, come nel foglio."""
+    circuiti in colonna (B–L), totale (M), corr.sake (O), corr.corsi (P), note
+    (R); riga 34 con le somme. Le somme sono FORMULE, come nel foglio."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -277,7 +282,12 @@ def to_xlsx(report: dict) -> bytes:
     ws.title = MONTHS_SHORT[month_n - 1].lower()
     bold = Font(bold=True)
     grey = PatternFill("solid", fgColor="EEEEEE")
-    letters = {key: get_column_letter(i + 2) for i, key in enumerate(COLUMN_KEYS)}   # B..J
+    letters = {key: get_column_letter(i + 2) for i, key in enumerate(COLUMN_KEYS)}   # B..L
+    n = len(COLUMN_KEYS)
+    first_col, last_col = get_column_letter(2), get_column_letter(n + 1)
+    # Come nel foglio: totale subito dopo i circuiti, una colonna vuota,
+    # corr.sake e corr.corsi, una colonna vuota, le note.
+    tot_col, sake_col, corsi_col, note_col = (get_column_letter(n + i) for i in (2, 4, 5, 7))
     by_key = {c["key"]: c for c in report["columns"]}
 
     for key, label, _flow in COLUMNS:
@@ -286,9 +296,10 @@ def to_xlsx(report: dict) -> bytes:
         cell.font = bold
         if by_key[key]["status"] != "ok":
             cell.fill = grey
-    ws["K1"], ws["M1"], ws["N1"], ws["O1"] = MONTHS_SHORT[month_n - 1], "corr.sake", "corr.corsi", "note"
-    for ref in ("K1", "M1", "N1", "O1"):
-        ws[ref].font = bold
+    for col, text in ((tot_col, MONTHS_SHORT[month_n - 1]), (sake_col, "corr.sake"), (corsi_col, "corr.corsi"),
+                      (note_col, "note")):
+        ws[f"{col}1"] = text
+        ws[f"{col}1"].font = bold
 
     sake = [letters[k] for k, _, flow in COLUMNS if flow == "sake"]
     corsi = [letters[k] for k, _, flow in COLUMNS if flow == "corsi"]
@@ -298,10 +309,10 @@ def to_xlsx(report: dict) -> bytes:
         for key, value in row["values"].items():
             if value is not None and value != 0:
                 ws[f"{letters[key]}{r}"] = round(value, 2)
-        ws[f"K{r}"] = f"=SUM(B{r}:J{r})"
-        ws[f"M{r}"] = "=" + "+".join(f"{c}{r}" for c in sake)
-        ws[f"N{r}"] = "=" + "+".join(f"{c}{r}" for c in corsi)
-    for col in list(letters.values()) + ["K", "M", "N"]:
+        ws[f"{tot_col}{r}"] = f"=SUM({first_col}{r}:{last_col}{r})"
+        ws[f"{sake_col}{r}"] = "=" + "+".join(f"{c}{r}" for c in sake)
+        ws[f"{corsi_col}{r}"] = "=" + "+".join(f"{c}{r}" for c in corsi)
+    for col in list(letters.values()) + [tot_col, sake_col, corsi_col]:
         ws[f"{col}34"] = f"=SUM({col}2:{col}32)"
         ws[f"{col}34"].font = bold
         for r in range(2, 35):
@@ -310,19 +321,19 @@ def to_xlsx(report: dict) -> bytes:
     note_row = 2
     missing = [c for c in report["columns"] if c["status"] != "ok"]
     for c in missing:
-        ws[f"O{note_row}"] = f"{c['label']}: {c['detail']}"
+        ws[f"{note_col}{note_row}"] = f"{c['label']}: {c['detail']}"
         note_row += 1
     for line in report["info"]:
-        ws[f"O{note_row}"] = line
+        ws[f"{note_col}{note_row}"] = line
         note_row += 1
     ws["A36"] = f"Corrispettivi di {report['label']} — generato il {report['generated_at']} dalla piattaforma Recupero crediti."
     ws["A37"] = ("ATTENZIONE: prospetto INCOMPLETO, mancano: " + ", ".join(report["missing"]) + "."
                  if not report["complete"] else "Tutte le fonti sono state lette.")
     ws["A37"].font = bold
     ws.column_dimensions["A"].width = 5
-    for col in list(letters.values()) + ["K", "M", "N"]:
+    for col in list(letters.values()) + [tot_col, sake_col, corsi_col]:
         ws.column_dimensions[col].width = 13
-    ws.column_dimensions["O"].width = 60
+    ws.column_dimensions[note_col].width = 60
     ws.freeze_panes = "B2"
 
     if report["review"]:
