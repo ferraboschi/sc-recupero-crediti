@@ -109,7 +109,7 @@ Per setup completo con Nginx + SSL: `sudo bash deploy/setup.sh`
 | `REMINDER_EMAIL_CC` / `REMINDER_AGENT_EMAILS` | Copia visibile (default fatture@) e indirizzi dei commerciali (`Maggioni:mail;Izzo:mail;Scotti:mail`) |
 | `REMINDER_EMAIL_HOUR` / `REMINDER_EMAIL_MINUTE` | Orario del giro quotidiano (default 09:15 Europe/Rome) |
 | `REMINDER_FOLLOWUP_ENABLED` | `true` accende il secondo avviso email: fattura scaduta da 7 giorni e ancora non pagata dopo il promemoria. Una sola email per cliente: più fatture da sollecitare, o con la scadenza a un giorno di distanza, partono insieme (default: spento, solo anteprima in Sistema) |
-| `SHOPIFY_SSA_STORE_URL` / `SHOPIFY_SSA_ACCESS_TOKEN` | Negozio Shopify dei corsi (SSA) per i corrispettivi: token di sola lettura degli ordini. Senza, le colonne SSA restano vuote e dichiarate «non collegato» |
+| `SHOPIFY_SSA_STORE_URL` + `SHOPIFY_SSA_CLIENT_ID` / `SHOPIFY_SSA_CLIENT_SECRET` (oppure `SHOPIFY_SSA_ACCESS_TOKEN`) | Negozio Shopify dei corsi (SSA) per i corrispettivi: token di sola lettura degli ordini. Senza, le colonne SSA restano vuote e dichiarate «non collegato» |
 | `CORRISPETTIVI_EMAIL_ENABLED` | `true` accende l'invio automatico dei corrispettivi del mese precedente, dal giorno `CORRISPETTIVI_EMAIL_DAY` (default 5), a `CORRISPETTIVI_EMAIL_TO` (default `fatture@sakecompany.com`). Default: spento, il file si scarica dalla tab Corrispettivi |
 | `REMINDER_FOLLOWUP_DAYS` / `REMINDER_FOLLOWUP_LOOKBACK_DAYS` | Giorni dalla scadenza (default 7) e giorni di recupero oltre il primo utile (default 6: weekend, giro saltato) |
 | `REMINDER_FOLLOWUP_MAX_SYNC_AGE_HOURS` | Il secondo avviso parte solo se l'ultimo sync delle fatture è riuscito ed è più recente di queste ore (default 3) |

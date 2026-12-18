@@ -353,7 +353,13 @@ def _store_settings(cfg) -> Dict[str, Optional[dict]]:
     ssa = None
     ssa_url = getattr(cfg, "SHOPIFY_SSA_STORE_URL", "")
     ssa_token = getattr(cfg, "SHOPIFY_SSA_ACCESS_TOKEN", "")
-    if ssa_url and ssa_token:
+    ssa_id = getattr(cfg, "SHOPIFY_SSA_CLIENT_ID", "")
+    ssa_secret = getattr(cfg, "SHOPIFY_SSA_CLIENT_SECRET", "")
+    if ssa_url and ssa_id and ssa_secret:
+        # App del Dev Dashboard: il token si chiede al momento e dura un giorno.
+        from backend.connectors.shopify_app_token import app_token
+        ssa = {"url": ssa_url, "token": lambda: app_token(ssa_url, ssa_id, ssa_secret)}
+    elif ssa_url and ssa_token:
         ssa = {"url": ssa_url, "token": lambda: ssa_token}
     return {"sake": sake, "ssa": ssa}
 

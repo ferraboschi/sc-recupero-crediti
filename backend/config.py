@@ -37,6 +37,9 @@ class Config:
     # accende solo con CORRISPETTIVI_EMAIL_ENABLED=true.
     SHOPIFY_SSA_STORE_URL = os.getenv("SHOPIFY_SSA_STORE_URL", "")
     SHOPIFY_SSA_ACCESS_TOKEN = os.getenv("SHOPIFY_SSA_ACCESS_TOKEN", "")
+    # App «Recupero Corrispettivi» del Dev Dashboard (sola lettura ordini).
+    SHOPIFY_SSA_CLIENT_ID = os.getenv("SHOPIFY_SSA_CLIENT_ID", "").strip()
+    SHOPIFY_SSA_CLIENT_SECRET = os.getenv("SHOPIFY_SSA_CLIENT_SECRET", "").strip()
     CORRISPETTIVI_EMAIL_ENABLED = os.getenv("CORRISPETTIVI_EMAIL_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
     # Terminali Flatpay di Sake Company: un file con altri terminali (lo stesso
     # accesso Flatpay vede anche un'altra azienda) viene rifiutato.
