@@ -161,8 +161,15 @@ def tally_flatpay(items: List[dict], year: int, month: int, terminals: List[str]
         days[day.day] = days.get(day.day, ZERO) + amount
         counted += 1
     review.sort(key=lambda r: (r["day"] or "", r["order"]))
-    return {"days": {str(d): str(v.quantize(CENT, rounding=ROUND_HALF_UP)) for d, v in days.items()},
-            "review": review, "counted": counted, "refused": refused, "notes": [], "source": "api"}
+    # Nessuna vendita contata: lo si dice sempre (un codice cliente sbagliato
+    # o un portale cambiato darebbero proprio questo); se c'erano righe ma
+    # nessuna è leggibile come vendita, non è una lettura riuscita.
+    notes = ["nessuna vendita nel mese sul portale"] if not counted else []
+    out = {"days": {str(d): str(v.quantize(CENT, rounding=ROUND_HALF_UP)) for d, v in days.items()},
+           "review": review, "counted": counted, "refused": refused, "notes": notes, "source": "api"}
+    if not counted and review:
+        out["error"] = "nessuna riga del portale è leggibile come vendita"
+    return out
 
 
 def tally_sumup(items: List[dict], year: int, month: int, tz_name: str = "Europe/Rome") -> dict:
@@ -570,7 +577,14 @@ def load_sumup(month: str, cfg=None, reader_factory=None) -> Optional[dict]:
         return {"error": "lettura non riuscita"}
 
 
-def load_flatpay(month: str, cfg=None, reader_factory=None) -> Optional[dict]:
+# Dopo un accesso rifiutato (password, codice di verifica) non si riprova a
+# ogni apertura della pagina: ogni tentativo può far partire un'email di
+# verifica o bloccare l'utente. Si riprova dopo qualche ora.
+FLATPAY_PAUSE_SECONDS = 6 * 3600
+_flatpay_pause: Dict[str, Any] = {"until": 0.0, "error": None, "user": None}
+
+
+def load_flatpay(month: str, cfg=None, reader_factory=None, now=None) -> Optional[dict]:
     """Le vendite Flatpay del mese lette dal portale. None = accesso non
     impostato (resta il file caricato a mano); {"error": ...} = non letto."""
     from backend.config import config as default_cfg
@@ -582,13 +596,20 @@ def load_flatpay(month: str, cfg=None, reader_factory=None) -> Optional[dict]:
     year, month_n = parse_month(month)
     start = datetime(year, month_n, 1, tzinfo=timezone.utc) - timedelta(days=1)
     end = datetime(year + (month_n == 12), month_n % 12 + 1, 1, tzinfo=timezone.utc) + timedelta(days=1)
+    import time
+    clock = now or time.time
+    if _flatpay_pause["user"] == user and clock() < _flatpay_pause["until"]:
+        return {"error": f"{_flatpay_pause['error']} (si riprova tra qualche ora)"}
     try:
         reader = (reader_factory or FlatpayPortalReader)(user, password, getattr(cfg, "FLATPAY_CUSTOMER_ID", ""))
         items = reader.fetch(start, end)
+        _flatpay_pause.update(until=0.0, error=None, user=None)
         return tally_flatpay(items, year, month_n, list(getattr(cfg, "FLATPAY_TERMINALS", []) or []),
                              getattr(cfg, "TIMEZONE", "Europe/Rome"))
     except FlatpayReadError as e:
         logger.error("Corrispettivi: Flatpay non letto (%s)", e)
+        if "accesso" in str(e) or "verifica" in str(e):
+            _flatpay_pause.update(until=clock() + FLATPAY_PAUSE_SECONDS, error=str(e), user=user)
         return {"error": str(e)}
     except Exception as e:
         logger.error("Corrispettivi: Flatpay non letto (%s)", type(e).__name__)
@@ -616,6 +637,8 @@ def generate(month: str, cfg=None, reader_factory=None, uploads: Optional[Dict[s
     if live is not None and live.get("error"):
         flatpay_error = live["error"]
     elif live is not None:
+        if uploads.get("flatpay"):
+            live = {**live, "notes": list(live.get("notes") or []) + ["letto il portale; il file caricato a mano non è usato"]}
         uploads["flatpay"] = live
     return build_report(month, load_stores(month, cfg, reader_factory), getattr(cfg, "TIMEZONE", "Europe/Rome"),
                         uploads=uploads, sumup=load_sumup(month, cfg, sumup_factory), flatpay_error=flatpay_error)
@@ -643,7 +666,9 @@ ALERT_DAY = 2
 def alert_recipients(cfg) -> List[str]:
     from backend.engine.reminder_email import normalize_email
     out: List[str] = []
-    raw = getattr(cfg, "CORRISPETTIVI_ALERT_TO", "") or getattr(cfg, "CORRISPETTIVI_EMAIL_TO", "") or ""
+    # Nessun ripiego sui destinatari del prospetto: l'avviso è per chi
+    # sistema le fonti, non per chi riceve il file.
+    raw = getattr(cfg, "CORRISPETTIVI_ALERT_TO", "") or ""
     for part in raw.replace(";", ",").split(","):
         email = normalize_email(part)
         if email and email not in out:
@@ -675,22 +700,31 @@ def check_sources(session, *, today: Optional[date] = None, cfg=None, mailer=Non
             out["skipped"] = "destinatario o chiave email mancanti"
             return out
         row = session.query(SyncState).filter(SyncState.key == ALERT_KEY).first()
-        done = list((row.result or {}).get("months") or []) if row is not None and isinstance(row.result, dict) else []
+        state = dict(row.result) if row is not None and isinstance(row.result, dict) else {}
+        known = state.get("problems") if isinstance(state.get("problems"), dict) else {}
+        done = list(known.get(month) or [])
         sent_row = session.query(SyncState).filter(SyncState.key == SENT_KEY).first()
         sent = list((sent_row.result or {}).get("months") or []) if sent_row is not None and isinstance(sent_row.result, dict) else []
-        if month in done or month in sent:
-            out["skipped"] = "già controllato"
+        if month in sent:
+            out["skipped"] = "mese già inviato"
             return out
         report = report or generate(month, cfg, uploads=load_uploads(session, month))
+        out["report"] = report
         problems = [c for c in report["columns"] if c["status"] not in ("ok", "manual")]
         out["problems"] = [c["label"] for c in problems]
         if not problems:
             out["skipped"] = "tutte le fonti lette"
             return out
+        # Un avviso per ogni causa NUOVA del mese: una fonte che si rompe dopo
+        # il primo avviso non resta in silenzio.
+        fresh = [c for c in problems if c["label"] not in done]
+        if not fresh:
+            out["skipped"] = "già avvisato"
+            return out
         lines = [f"Corrispettivi di {report['label']}: queste colonne oggi NON sono compilate dalla piattaforma.", ""]
         lines += [f"  - {c['label']}: {c['detail']}" for c in problems]
-        lines += ["", f"L'invio automatico parte dal giorno {getattr(cfg, 'CORRISPETTIVI_EMAIL_DAY', 5)}: "
-                      "una fonte che non risponde lo trattiene, una fonte non collegata esce vuota e dichiarata.",
+        lines += ["", f"L'invio automatico del prospetto è dal giorno {getattr(cfg, 'CORRISPETTIVI_EMAIL_DAY', 5)} del mese: "
+                      "una fonte che non risponde lo trattiene finché non torna, una fonte non collegata esce vuota e dichiarata.",
                   "", "Messaggio automatico della piattaforma Recupero crediti."]
         own = mailer is None
         if own:
@@ -698,13 +732,16 @@ def check_sources(session, *, today: Optional[date] = None, cfg=None, mailer=Non
             mailer = ResendMailer(cfg.RESEND_API_KEY, getattr(cfg, "RESEND_API_URL", None))
         try:
             mailer.send(sender=cfg.REMINDER_EMAIL_FROM, to=to, subject=f"Corrispettivi {report['label']}: fonti da sistemare",
-                        text="\n".join(lines), idempotency_key=f"corrispettivi-avviso-{month}")
+                        text="\n".join(lines),
+                        idempotency_key=f"corrispettivi-avviso-{month}-{'-'.join(sorted(c['key'] for c in fresh))}")
         finally:
             if own:
                 mailer.close()
         row = row or SyncState(key=ALERT_KEY)
         row.last_sync = datetime.utcnow()
-        row.result = {"months": (done + [month])[-36:]}
+        known = {m: v for m, v in sorted(known.items())[-35:] if m != month}
+        known[month] = sorted(set(done) | {c["label"] for c in problems})
+        row.result = {"problems": known}
         session.add(row)
         session.commit()
         out["alerted"] = True
@@ -737,7 +774,7 @@ def compose_email(report: dict) -> dict:
 
 
 def send_monthly(session, *, today: Optional[date] = None, cfg=None, mailer=None, reader_factory=None,
-                 month: Optional[str] = None) -> dict:
+                 month: Optional[str] = None, report: Optional[dict] = None) -> dict:
     """Dal giorno 5: manda il prospetto del mese precedente, UNA volta sola
     (ricordata in sync_state). Mai un'eccezione verso lo scheduler."""
     from backend.config import config as default_cfg
@@ -765,7 +802,9 @@ def send_monthly(session, *, today: Optional[date] = None, cfg=None, mailer=None
         if not to or not cfg.RESEND_API_KEY:
             out["skipped"] = "destinatario o chiave email mancanti"
             return out
-        report = generate(month, cfg, reader_factory, uploads=load_uploads(session, month))
+        # Il controllo delle fonti dello stesso giro ha già letto tutto: non si rilegge.
+        if report is None or report.get("month") != month:
+            report = generate(month, cfg, reader_factory, uploads=load_uploads(session, month))
         if any(c["status"] == "error" for c in report["columns"]):
             # Un negozio collegato che oggi non risponde: non si manda un
             # prospetto bucato, si riprova al prossimo giro.

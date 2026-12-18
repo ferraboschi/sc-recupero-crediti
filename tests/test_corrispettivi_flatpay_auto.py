@@ -132,10 +132,11 @@ def _auto_cfg(**over):
 
 
 def test_generate_prefers_the_portal_and_falls_back_to_the_uploaded_file():
+    corr._flatpay_pause.update(until=0.0, error=None, user=None)
     assert corr.load_flatpay("2026-11", SimpleNamespace()) is None
     upload = {"days": {"6": "1.00"}, "counted": 1, "uploaded_at": "2026-12-02T09:00:00", "review": [], "notes": []}
     live = corr.generate("2026-11", _auto_cfg(), Empty, uploads={"flatpay": upload}, flatpay_factory=Fine)
-    assert live["totals"]["flatpay"] == 410.2
+    assert live["totals"]["flatpay"] == 410.2 and any("file caricato a mano non è usato" in i for i in live["info"])
     fallback = corr.generate("2026-11", _auto_cfg(), Empty, uploads={"flatpay": upload}, flatpay_factory=Broken)
     col = next(c for c in fallback["columns"] if c["key"] == "flatpay")
     assert fallback["totals"]["flatpay"] == 1.0 and col["status"] == "ok" and any("usato il file" in i for i in fallback["info"])
@@ -149,24 +150,87 @@ def _problem_report():
                              flatpay_error="accesso a Flatpay rifiutato (HTTP 401)")
 
 
-def test_day_two_alert_goes_once_and_only_when_a_source_is_not_filled(test_db_session):
+def test_alert_goes_once_per_cause_only_to_the_alert_address(test_db_session):
     mailer = Mailer()
-    early = corr.check_sources(test_db_session, today=date(2026, 12, 1), cfg=_cfg(), mailer=mailer, report=_problem_report())
-    off = corr.check_sources(test_db_session, today=date(2026, 12, 2), cfg=_cfg(CORRISPETTIVI_EMAIL_ENABLED=False),
+    to = dict(CORRISPETTIVI_ALERT_TO="owner@example.com")
+    early = corr.check_sources(test_db_session, today=date(2026, 12, 1), cfg=_cfg(**to), mailer=mailer, report=_problem_report())
+    off = corr.check_sources(test_db_session, today=date(2026, 12, 2), cfg=_cfg(CORRISPETTIVI_EMAIL_ENABLED=False, **to),
                              mailer=mailer, report=_problem_report())
-    assert early["skipped"] and off["skipped"] and not mailer.sent
+    # Senza un indirizzo per l'avviso non parte nulla: mai ai destinatari del prospetto.
+    nobody = corr.check_sources(test_db_session, today=date(2026, 12, 2), cfg=_cfg(), mailer=mailer, report=_problem_report())
+    assert early["skipped"] and off["skipped"] and nobody["skipped"] == "destinatario o chiave email mancanti" and not mailer.sent
     fine = corr.build_report("2026-11", {"sake": {"orders": []}, "ssa": {"orders": []}}, sumup={"items": []},
                              uploads={"flatpay": corr.tally_flatpay(NOVEMBER, 2026, 11, TERMINALS)})
-    ok = corr.check_sources(test_db_session, today=date(2026, 12, 2), cfg=_cfg(), mailer=mailer, report=fine)
-    assert ok["skipped"] == "tutte le fonti lette" and not mailer.sent
-    out = corr.check_sources(test_db_session, today=date(2026, 12, 3), cfg=_cfg(CORRISPETTIVI_ALERT_TO="owner@example.com"),
-                             mailer=mailer, report=_problem_report())
+    ok = corr.check_sources(test_db_session, today=date(2026, 12, 2), cfg=_cfg(**to), mailer=mailer, report=fine)
+    assert ok["skipped"] == "tutte le fonti lette" and not mailer.sent and ok["report"] is fine
+    out = corr.check_sources(test_db_session, today=date(2026, 12, 3), cfg=_cfg(**to), mailer=mailer, report=_problem_report())
     assert out["alerted"] and out["problems"] == ["Flatpay"] and len(mailer.sent) == 1
     mail = mailer.sent[0]
     assert mail["to"] == ["owner@example.com"] and "fonti da sistemare" in mail["subject"]
     assert "Flatpay: Flatpay non letto: accesso a Flatpay rifiutato (HTTP 401)" in mail["text"] and "cassa" not in mail["text"]
-    again = corr.check_sources(test_db_session, today=date(2026, 12, 4), cfg=_cfg(), mailer=mailer, report=_problem_report())
-    assert again["skipped"] == "già controllato" and len(mailer.sent) == 1
-    broken = corr.check_sources(test_db_session, today=date(2027, 1, 2), cfg=_cfg(), mailer=Mailer(RuntimeError("giù")),
+    again = corr.check_sources(test_db_session, today=date(2026, 12, 4), cfg=_cfg(**to), mailer=mailer, report=_problem_report())
+    assert again["skipped"] == "già avvisato" and len(mailer.sent) == 1
+    # Una causa nuova nello stesso mese (SumUp si rompe dopo) fa partire un altro avviso.
+    worse = corr.build_report("2026-11", {"sake": {"orders": []}, "ssa": {"orders": []}}, sumup={"error": "chiave rifiutata"},
+                              flatpay_error="accesso a Flatpay rifiutato (HTTP 401)")
+    more = corr.check_sources(test_db_session, today=date(2026, 12, 6), cfg=_cfg(**to), mailer=mailer, report=worse)
+    assert more["alerted"] and len(mailer.sent) == 2 and "Sumup" in mailer.sent[1]["text"]
+    assert mailer.sent[0]["idempotency_key"] != mailer.sent[1]["idempotency_key"]
+    broken = corr.check_sources(test_db_session, today=date(2027, 1, 2), cfg=_cfg(**to), mailer=Mailer(RuntimeError("giù")),
                                 report=corr.build_report("2026-12", {"sake": {"orders": []}, "ssa": {"orders": []}}))
     assert broken["skipped"] == "errore" and not broken["alerted"]
+
+
+def test_an_empty_or_unreadable_portal_read_is_never_a_silent_zero():
+    empty = corr.tally_flatpay([], 2026, 11, TERMINALS)
+    assert empty["notes"] == ["nessuna vendita nel mese sul portale"] and "error" not in empty
+    junk = corr.tally_flatpay([sale("x", "2026-11-05T10:00:00Z", "12"), sale("y", "boh", 100)], 2026, 11, TERMINALS)
+    assert junk["error"] and junk["counted"] == 0
+
+    class Junk:
+        def __init__(self, *a):
+            pass
+
+        def fetch(self, start, end):
+            return [sale("x", "2026-11-05T10:00:00Z", "12")]
+
+    corr._flatpay_pause.update(until=0.0, error=None, user=None)
+    rep = corr.generate("2026-11", _auto_cfg(), Empty, flatpay_factory=Junk)
+    col = next(c for c in rep["columns"] if c["key"] == "flatpay")
+    assert col["status"] == "error" and "flatpay" not in rep["totals"]
+
+
+def test_a_refused_login_is_not_retried_at_every_page_view():
+    corr._flatpay_pause.update(until=0.0, error=None, user=None)
+    tries = []
+
+    class Refused:
+        def __init__(self, *a):
+            tries.append(1)
+
+        def fetch(self, start, end):
+            raise FlatpayReadError("Flatpay chiede un codice di verifica via email: accesso automatico non possibile")
+
+    clock = [1000.0]
+    first = corr.load_flatpay("2026-11", _auto_cfg(), Refused, now=lambda: clock[0])
+    second = corr.load_flatpay("2026-11", _auto_cfg(), Refused, now=lambda: clock[0])
+    assert "verifica" in first["error"] and "si riprova tra qualche ora" in second["error"] and len(tries) == 1
+    clock[0] += corr.FLATPAY_PAUSE_SECONDS + 1
+    corr.load_flatpay("2026-11", _auto_cfg(), Refused, now=lambda: clock[0])
+    assert len(tries) == 2
+    clock[0] += corr.FLATPAY_PAUSE_SECONDS + 1
+    assert corr.load_flatpay("2026-11", _auto_cfg(), Fine, now=lambda: clock[0])["counted"] == 8
+    corr._flatpay_pause.update(until=0.0, error=None, user=None)
+
+
+def test_the_morning_run_reads_the_sources_once(test_db_session):
+    rep = corr.build_report("2026-11", {"sake": {"orders": []}, "ssa": {"orders": []}}, sumup={"items": []},
+                            uploads={"flatpay": corr.tally_flatpay(NOVEMBER, 2026, 11, TERMINALS)})
+
+    class Never:
+        def __init__(self, *a):
+            raise AssertionError("non si deve rileggere")
+
+    mailer = Mailer()
+    out = corr.send_monthly(test_db_session, today=date(2026, 12, 5), cfg=_cfg(), mailer=mailer, reader_factory=Never, report=rep)
+    assert out["sent"] and mailer.sent[0]["subject"] == "Corrispettivi novembre 2026"
