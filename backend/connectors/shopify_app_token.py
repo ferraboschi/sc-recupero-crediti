@@ -22,6 +22,13 @@ class AppTokenError(RuntimeError):
     pass
 
 
+def invalidate(store_url: str, client_id: str) -> None:
+    """Dimentica il token in memoria: al prossimo uso se ne chiede uno nuovo
+    (serve quando il negozio lo rifiuta: app reinstallata, segreto cambiato)."""
+    with _lock:
+        _cache.pop((store_url.rstrip("/"), client_id), None)
+
+
 def app_token(store_url: str, client_id: str, client_secret: str, *, post=None, now: Callable[[], float] = time.time) -> str:
     key = (store_url.rstrip("/"), client_id)
     with _lock:
@@ -35,8 +42,10 @@ def app_token(store_url: str, client_id: str, client_secret: str, *, post=None, 
                 timeout=15,
             )
         except Exception as e:
+            logger.warning("Token Shopify del negozio dei corsi: richiesta non riuscita (%s)", type(e).__name__)
             raise AppTokenError(f"accesso al negozio non riuscito ({type(e).__name__})") from None
         if resp.status_code != 200:
+            logger.warning("Token Shopify del negozio dei corsi: rifiutato (HTTP %s)", resp.status_code)
             raise AppTokenError(f"accesso al negozio rifiutato (HTTP {resp.status_code})")
         try:
             data = resp.json()

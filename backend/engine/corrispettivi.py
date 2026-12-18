@@ -357,8 +357,9 @@ def _store_settings(cfg) -> Dict[str, Optional[dict]]:
     ssa_secret = getattr(cfg, "SHOPIFY_SSA_CLIENT_SECRET", "")
     if ssa_url and ssa_id and ssa_secret:
         # App del Dev Dashboard: il token si chiede al momento e dura un giorno.
-        from backend.connectors.shopify_app_token import app_token
-        ssa = {"url": ssa_url, "token": lambda: app_token(ssa_url, ssa_id, ssa_secret)}
+        from backend.connectors.shopify_app_token import app_token, invalidate
+        ssa = {"url": ssa_url, "token": lambda: app_token(ssa_url, ssa_id, ssa_secret),
+               "invalidate": lambda: invalidate(ssa_url, ssa_id)}
     elif ssa_url and ssa_token:
         ssa = {"url": ssa_url, "token": lambda: ssa_token}
     return {"sake": sake, "ssa": ssa}
@@ -378,22 +379,32 @@ def load_stores(month: str, cfg=None, reader_factory=None) -> Dict[str, dict]:
         if settings is None:
             out[store] = {"missing": True}
             continue
-        reader = None
-        try:
-            reader = (reader_factory or ShopifyTransactionsReader)(settings["url"], settings["token"], cfg.SHOPIFY_API_VERSION)
-            out[store] = {"orders": reader.fetch_orders_updated_since(since)}
-        except ShopifyReadError as e:
-            logger.error("Corrispettivi: %s non letto (%s)", STORE_LABELS[store], e)
-            out[store] = {"error": str(e)}
-        except Exception as e:
-            logger.error("Corrispettivi: %s non letto (%s)", STORE_LABELS[store], type(e).__name__)
-            out[store] = {"error": "lettura non riuscita"}
-        finally:
+        # Con un token a scadenza (app del Dev Dashboard) un rifiuto può voler
+        # dire «token non più valido»: lo si dimentica e si riprova UNA volta.
+        attempts = 2 if settings.get("invalidate") else 1
+        for attempt in range(1, attempts + 1):
+            reader = None
             try:
-                if reader is not None:
-                    reader.close()
+                reader = (reader_factory or ShopifyTransactionsReader)(settings["url"], settings["token"], cfg.SHOPIFY_API_VERSION)
+                out[store] = {"orders": reader.fetch_orders_updated_since(since)}
+            except ShopifyReadError as e:
+                logger.error("Corrispettivi: %s non letto (%s)", STORE_LABELS[store], e)
+                out[store] = {"error": str(e)}
+            except Exception as e:
+                logger.error("Corrispettivi: %s non letto (%s)", STORE_LABELS[store], type(e).__name__)
+                out[store] = {"error": "lettura non riuscita"}
+            finally:
+                try:
+                    if reader is not None:
+                        reader.close()
+                except Exception:
+                    pass
+            if "orders" in out[store] or attempt == attempts:
+                break
+            try:
+                settings["invalidate"]()
             except Exception:
-                pass
+                break
     return out
 
 
@@ -439,7 +450,7 @@ def compose_email(report: dict) -> dict:
                       "sono elencati nel foglio «da verificare»."]
     lines += [""] + report["info"] if report["info"] else []
     lines += ["", "Regola: incassi degli ordini Shopify senza tag B2B/B2D, per circuito di pagamento, nel giorno "
-                  "dell'incasso; i rimborsi sono in negativo.", "", "Messaggio automatico della piattaforma Recupero crediti."]
+                  "dell'incasso; i rimborsi sono in negativo. Flatpay: vendite completate del report del portale.", "", "Messaggio automatico della piattaforma Recupero crediti."]
     subject = f"Corrispettivi {report['label']}" + ("" if report["complete"] else " (INCOMPLETO)")
     return {"subject": subject, "text": "\n".join(lines)}
 

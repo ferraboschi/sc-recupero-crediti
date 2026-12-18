@@ -85,7 +85,8 @@ export default function Corrispettivi() {
       const resp = await client.post('/corrispettivi/flatpay', body, { params: { month }, timeout: 60000 })
       const d = resp.data
       setUploadNote(`Flatpay ${month}: ${d.counted} vendite, ${fmt(d.total)} €`
-        + (d.review ? `, ${d.review} righe da verificare` : '') + '. Premi «Genera» per vederle nel prospetto.')
+        + (d.review ? `, ${d.review} righe da verificare` : '') + '. Premi «Genera» per vederle nel prospetto.'
+        + (d.notes?.length ? ` Attenzione: ${d.notes.join('; ')}.` : ''))
     } catch (err) {
       const detail = err?.response?.data?.detail
       setUploadNote(typeof detail === 'string' && err?.response?.status === 422
@@ -137,7 +138,8 @@ export default function Corrispettivi() {
               <input type="file" accept=".xlsx" className="hidden" onChange={caricaFlatpay} disabled={uploading || !month} />
             </label>
             <span className="text-xs text-txt-muted">
-              Dal portale Flatpay: Transazioni → mese intero → Scarica → Excel. Vale per il mese scelto qui sopra.
+              Dal portale Flatpay: Transazioni → mese intero → Scarica → Excel, senza rinominare il file. Vale per il mese
+              scelto qui sopra. Un file caricato dopo l'invio automatico del mese non viene rispedito.
             </span>
           </div>
           <p className="text-xs text-txt-secondary mt-2 min-h-[1rem]">{uploadNote}</p>

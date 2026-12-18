@@ -351,3 +351,31 @@ def test_ssa_store_can_use_a_dev_dashboard_app_and_never_leaks_the_secret():
     cfg = _cfg(SHOPIFY_SSA_STORE_URL="https://ssa.example", SHOPIFY_SSA_CLIENT_ID="id", SHOPIFY_SSA_CLIENT_SECRET="s")
     assert corr._store_settings(cfg)["ssa"]["url"] == "https://ssa.example"
     assert corr._store_settings(_cfg(SHOPIFY_SSA_STORE_URL="https://ssa.example", SHOPIFY_SSA_CLIENT_ID="id"))["ssa"] is None
+
+
+def test_a_refused_expiring_token_is_forgotten_and_the_read_retried_once():
+    from backend.connectors.shopify_transactions import ShopifyReadError
+    seen = {"reads": 0, "forgot": 0}
+
+    class Flaky:
+        def __init__(self, url, token, version):
+            pass
+
+        def fetch_orders_updated_since(self, since):
+            seen["reads"] += 1
+            if seen["reads"] == 1:
+                raise ShopifyReadError("richiesta non riuscita (HTTPStatusError)")
+            return []
+
+        def close(self):
+            pass
+
+    settings = {"sake": None, "ssa": {"url": "u", "token": lambda: "t", "invalidate": lambda: seen.__setitem__("forgot", seen["forgot"] + 1)}}
+    import pytest as _p
+    mp = _p.MonkeyPatch()
+    mp.setattr(corr, "_store_settings", lambda cfg: settings)
+    try:
+        out = corr.load_stores("2026-03", _cfg(), Flaky)
+    finally:
+        mp.undo()
+    assert out["ssa"] == {"orders": []} and seen == {"reads": 2, "forgot": 1} and out["sake"] == {"missing": True}

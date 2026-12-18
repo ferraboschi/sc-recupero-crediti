@@ -60,15 +60,15 @@ def export(month: str = Query(..., description="AAAA-MM"), session: Session = De
 
 
 @router.post("/flatpay")
-async def upload_flatpay(month: str = Query(..., description="AAAA-MM"), file: UploadFile = File(...),
-                         session: Session = Depends(get_session)):
+def upload_flatpay(month: str = Query(..., description="AAAA-MM"), file: UploadFile = File(...),
+                   session: Session = Depends(get_session)):
     """Carica il «Report transazioni» di Flatpay del mese: compila la colonna
     Flatpay. Ricaricare lo stesso mese sostituisce il file precedente."""
     try:
         year, month_n = corr.parse_month(month)
     except corr.BadMonth as e:
         raise HTTPException(status_code=400, detail=str(e))
-    data = await file.read(flatpay.MAX_BYTES + 1)
+    data = file.file.read(flatpay.MAX_BYTES + 1)
     try:
         parsed = flatpay.parse_report(data, year, month_n, terminals=config.FLATPAY_TERMINALS,
                                       filename=file.filename or "")
