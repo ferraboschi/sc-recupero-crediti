@@ -98,6 +98,10 @@ export default function Corrispettivi() {
 
   const stale = report && report.month !== month
   const email = status?.email
+  // Con Flatpay letto dal portale il file non serve: il caricamento torna
+  // solo se quella lettura non riesce (è il ripiego), o se non è impostata.
+  const flatpayColumn = report && !stale ? report.columns.find((c) => c.key === 'flatpay') : null
+  const showFlatpayUpload = !status?.flatpay_auto || flatpayColumn?.status === 'error'
 
   return (
     <div className="space-y-4">
@@ -132,6 +136,8 @@ export default function Corrispettivi() {
           <p className="text-xs text-txt-secondary mt-3 min-h-[1rem]">
             {message || (stale ? 'Il prospetto qui sotto è di un altro mese: premi «Genera».' : '')}
           </p>
+          {showFlatpayUpload && (
+          <>
           <div className="mt-3 pt-3 border-t border-dark-border flex flex-wrap items-center gap-3">
             <label className={`sc-btn-secondary cursor-pointer ${uploading || !month ? 'opacity-50 pointer-events-none' : ''}`}>
               {uploading ? 'Carico…' : 'Carica file Flatpay'}
@@ -142,7 +148,18 @@ export default function Corrispettivi() {
               scelto qui sopra. Un file caricato dopo l'invio automatico del mese non viene rispedito.
             </span>
           </div>
-          <p className="text-xs text-txt-secondary mt-2 min-h-[1rem]">{uploadNote}</p>
+          <p className="text-xs text-txt-secondary mt-2 min-h-[1rem]">
+            {status?.flatpay_auto
+              ? 'La lettura automatica di Flatpay non è riuscita: per questo mese si può caricare il file. ' + uploadNote
+              : uploadNote}
+          </p>
+          </>
+          )}
+          {!showFlatpayUpload && (
+            <p className="text-xs text-txt-muted mt-3 pt-3 border-t border-dark-border">
+              Flatpay: letto in automatico dal portale, nessun file da caricare.
+            </p>
+          )}
           {email && (
             <p className="text-xs text-txt-muted mt-1">
               {email.enabled
