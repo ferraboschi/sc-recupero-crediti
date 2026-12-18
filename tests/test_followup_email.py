@@ -2879,7 +2879,7 @@ class TestApi:
             inv = _due(test_db_session, _other(test_db_session, 100 + n), num=f"OK/{n}")
             test_db_session.add(InvoiceFollowupEmail(invoice_id=inv.id, customer_id=inv.customer_id, due_date=DUE7,
                                                      status="sent", mode="reale",
-                                                     created_at=datetime(2026, 12, 1, 12, n)))
+                                                     created_at=datetime(2099, 12, 1, 12, n)))   # «più recenti» qualunque sia la data di oggi
         test_db_session.commit()
         data = test_client.get("/api/reminders/followup").json()
         assert len(data["recent"]) == 30 and {r["status"] for r in data["recent"]} == {"sent"}

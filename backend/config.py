@@ -31,6 +31,21 @@ class Config:
     SHOPIFY_API_VERSION = os.getenv("SHOPIFY_API_VERSION", "2025-10")
     SHOPIFY_PIVA_FIELD = os.getenv("SHOPIFY_PIVA_FIELD", "address2")
 
+    # Corrispettivi mensili (backend/engine/corrispettivi.py). Il negozio del
+    # sake è quello sopra; quello dei corsi (SSA) ha un token suo, di sola
+    # lettura degli ordini. L'invio automatico (giorno 5, mese precedente) si
+    # accende solo con CORRISPETTIVI_EMAIL_ENABLED=true.
+    SHOPIFY_SSA_STORE_URL = os.getenv("SHOPIFY_SSA_STORE_URL", "")
+    SHOPIFY_SSA_ACCESS_TOKEN = os.getenv("SHOPIFY_SSA_ACCESS_TOKEN", "")
+    CORRISPETTIVI_EMAIL_ENABLED = os.getenv("CORRISPETTIVI_EMAIL_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+    # Terminali Flatpay di Sake Company: un file con altri terminali (lo stesso
+    # accesso Flatpay vede anche un'altra azienda) viene rifiutato.
+    FLATPAY_TERMINALS = [t.strip() for t in os.getenv("FLATPAY_TERMINALS", "1854407205,1854407206").split(",") if t.strip()]
+    CORRISPETTIVI_EMAIL_TO = os.getenv("CORRISPETTIVI_EMAIL_TO", "fatture@sakecompany.com")
+    _corr_day = os.getenv("CORRISPETTIVI_EMAIL_DAY", "5").strip()
+    # Tra 1 e 28: un valore sbagliato non deve né fermare l'avvio né far saltare i mesi corti.
+    CORRISPETTIVI_EMAIL_DAY = min(max(int(_corr_day), 1), 28) if _corr_day.isdigit() else 5
+
     # Database
     # Use DATABASE_URL for PostgreSQL (Supabase) or fall back to SQLite
     DATABASE_URL = os.getenv(

@@ -1,0 +1,501 @@
+"""Corrispettivi mensili: gli incassi B2C giorno per giorno, una colonna per
+circuito, nella forma del foglio «corrispettivi SC» usato in amministrazione.
+
+LE REGOLE (decise dall'owner il 18/12/2026, verificate sul foglio di marzo
+2026, che torna al centesimo):
+- Contano gli incassi degli ordini Shopify che NON hanno il tag B2B né B2D:
+  le vendite con fattura sono escluse dai corrispettivi.
+- La colonna è il CIRCUITO con cui l'ordine è stato pagato (Shopify Payments,
+  PayPal, Stripe, Satispay); il giorno è quello dell'incasso, in ora italiana.
+- Un rimborso è un importo negativo nel giorno del rimborso.
+- Importi lordi: così come li ha pagati il cliente.
+- I buoni regalo usati per pagare non sono un incasso (lo è stata la vendita
+  del buono).
+- Ciò che non si sa classificare (pagamento «manuale», circuito sconosciuto)
+  NON entra nei totali e NON sparisce: finisce nell'elenco «Da verificare».
+- Una fonte non collegata o non leggibile resta VUOTA e dichiarata tale: mai
+  uno zero che sembra un dato.
+
+Colonne «corr.sake» / «corr.corsi»: la somma dei circuiti del sake e di
+quelli dei corsi (SSA), come nel foglio.
+"""
+import calendar
+import io
+import logging
+import re
+from datetime import date, datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
+
+# (chiave, intestazione del foglio, flusso) — nell'ORDINE del foglio.
+COLUMNS: List[Tuple[str, str, str]] = [
+    ("paypal", "Paypal", "sake"),
+    ("paypal_ssa", "Paypal SSA", "corsi"),
+    ("stripe", "Stripe", "sake"),
+    ("satispay", "Satispay", "sake"),
+    ("satispay_ssa", "Satispay SSA", "corsi"),
+    ("sumup", "Sumup", "sake"),
+    ("flatpay", "Flatpay", "sake"),
+    ("shopify_ssa", "Shopify SSA", "corsi"),
+    ("shopify", "Shopify", "sake"),
+]
+COLUMN_KEYS = [k for k, _, _ in COLUMNS]
+
+# Circuito di Shopify → colonna, per negozio.
+STORE_GATEWAYS: Dict[str, Dict[str, str]] = {
+    "sake": {"shopify_payments": "shopify", "paypal": "paypal", "stripe": "stripe", "satispay": "satispay"},
+    "ssa": {"shopify_payments": "shopify_ssa", "paypal": "paypal_ssa", "satispay": "satispay_ssa"},
+}
+STORE_LABELS = {"sake": "Shopify Sake Company", "ssa": "Shopify SSA"}
+EXCLUDED_ORDER_TAGS = {"b2b", "b2d"}
+NOT_A_TAKING = {"gift_card"}                 # buono regalo usato come pagamento
+MONEY_IN = {"SALE", "CAPTURE"}
+MONEY_OUT = {"REFUND"}
+MONTHS_IT = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre",
+             "ottobre", "novembre", "dicembre"]
+MONTHS_SHORT = ["GEN", "FEB", "MAR", "APR", "MAG", "GIU", "LUG", "AGO", "SET", "OTT", "NOV", "DIC"]
+ZERO = Decimal("0")
+CENT = Decimal("0.01")
+MAX_TRANSACTIONS = 30    # come nel lettore (connectors/shopify_transactions.py)
+
+
+class BadMonth(ValueError):
+    pass
+
+
+def parse_month(value: str) -> Tuple[int, int]:
+    m = re.fullmatch(r"(\d{4})-(\d{2})", (value or "").strip())
+    if not m or not 1 <= int(m.group(2)) <= 12 or int(m.group(1)) < 2020:
+        raise BadMonth("mese non valido (atteso AAAA-MM)")
+    return int(m.group(1)), int(m.group(2))
+
+
+def previous_month(today: date) -> str:
+    first = today.replace(day=1)
+    last_prev = first - timedelta(days=1)
+    return f"{last_prev.year:04d}-{last_prev.month:02d}"
+
+
+def month_label(year: int, month: int) -> str:
+    return f"{MONTHS_IT[month - 1]} {year}"
+
+
+def _amount(value: Any) -> Optional[Decimal]:
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return amount if amount.is_finite() else None
+
+
+def _local_day(processed_at: Any, tz: ZoneInfo) -> Optional[date]:
+    if not processed_at:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(processed_at).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(tz).date()
+
+
+def tally_store(orders: List[dict], store: str, year: int, month: int, tz_name: str = "Europe/Rome") -> dict:
+    """Gli incassi di UN negozio nel mese: {days: {giorno: {colonna: Decimal}},
+    review: [...], gift_cards: Decimal, excluded_tagged: n}. Puro."""
+    tz = ZoneInfo(tz_name)
+    mapping = STORE_GATEWAYS[store]
+    days: Dict[int, Dict[str, Decimal]] = {}
+    review: List[dict] = []
+    gift = ZERO
+    excluded = 0
+
+    def to_review(order, tx, day, amount, why):
+        review.append({
+            "store": STORE_LABELS[store], "order": order.get("name") or "?", "day": day.isoformat() if day else None,
+            "gateway": tx.get("gateway") or "—", "amount": float(amount) if amount is not None else None, "why": why,
+        })
+
+    for order in orders or []:
+        if order.get("test"):
+            continue
+        txs = order.get("transactions") or []
+        if len(txs) >= MAX_TRANSACTIONS:
+            # La lettura si ferma a MAX_TRANSACTIONS per ordine: non si conta
+            # un ordine di cui si potrebbe aver letto solo una parte, e lo si
+            # dice anche se nessuna delle transazioni lette cade nel mese.
+            review.append({"store": STORE_LABELS[store], "order": order.get("name") or "?", "day": None, "gateway": "—",
+                           "amount": None, "why": "ordine con troppe transazioni: da contare a mano"})
+            continue
+        tags = {str(t).strip().lower() for t in (order.get("tags") or [])}
+        relevant = []
+        for tx in txs:
+            if tx.get("test") or (tx.get("status") or "").upper() != "SUCCESS":
+                continue
+            kind = (tx.get("kind") or "").upper()
+            if kind not in MONEY_IN and kind not in MONEY_OUT:
+                continue
+            day = _local_day(tx.get("processedAt"), tz)
+            amount = _amount(((tx.get("amountSet") or {}).get("shopMoney") or {}).get("amount"))
+            currency = ((tx.get("amountSet") or {}).get("shopMoney") or {}).get("currencyCode")
+            if day is None or amount is None:
+                to_review(order, tx, day, amount, "data o importo non leggibili")
+                continue
+            if (day.year, day.month) != (year, month):
+                continue
+            relevant.append((tx, kind, day, amount, currency))
+        if not relevant:
+            continue
+        if tags & EXCLUDED_ORDER_TAGS:
+            excluded += 1
+            continue
+        for tx, kind, day, amount, currency in relevant:
+            signed = amount if kind in MONEY_IN else -amount
+            gateway = (tx.get("gateway") or "").strip().lower()
+            if gateway in NOT_A_TAKING:
+                gift += signed
+                continue
+            if currency != "EUR":
+                to_review(order, tx, day, signed, f"valuta {currency or 'non indicata'}")
+                continue
+            column = mapping.get(gateway)
+            if column is None:
+                why = "pagamento manuale (bonifico o altro): non è un incasso di un circuito" if gateway == "manual" \
+                    else "circuito non previsto nel foglio"
+                to_review(order, tx, day, signed, why)
+                continue
+            cell = days.setdefault(day.day, {})
+            cell[column] = cell.get(column, ZERO) + signed
+    for cell in days.values():          # al centesimo: video e file dicono lo stesso numero
+        for column in cell:
+            cell[column] = cell[column].quantize(CENT, rounding=ROUND_HALF_UP)
+    review.sort(key=lambda r: (r["day"] or "", r["order"]))
+    return {"days": days, "review": review, "gift_cards": gift, "excluded_tagged": excluded}
+
+
+def build_report(month: str, stores: Dict[str, dict], tz_name: str = "Europe/Rome",
+                 generated_at: Optional[datetime] = None, uploads: Optional[Dict[str, dict]] = None) -> dict:
+    """Il prospetto del mese a partire da ciò che ogni negozio ha dato.
+    `stores[negozio]` = {"orders": [...]} oppure {"error": "motivo"} oppure
+    {"missing": True} (non collegato). `uploads[colonna]` = ciò che è stato
+    caricato da file per quel mese (oggi: Flatpay)."""
+    year, month_n = parse_month(month)
+    n_days = calendar.monthrange(year, month_n)[1]
+    cells: Dict[int, Dict[str, Decimal]] = {d: {} for d in range(1, n_days + 1)}
+    sources: Dict[str, dict] = {}
+    review: List[dict] = []
+    info: List[str] = []
+
+    for store in ("sake", "ssa"):
+        state = stores.get(store) or {"missing": True}
+        columns = sorted(set(STORE_GATEWAYS[store].values()), key=COLUMN_KEYS.index)
+        if state.get("missing"):
+            status = {"status": "missing", "detail": f"{STORE_LABELS[store]} non collegato"}
+        elif state.get("error"):
+            status = {"status": "error", "detail": f"{STORE_LABELS[store]} non letto: {state['error']}"}
+        else:
+            got = tally_store(state.get("orders") or [], store, year, month_n, tz_name)
+            for day, values in got["days"].items():
+                for column, amount in values.items():
+                    cells[day][column] = cells[day].get(column, ZERO) + amount
+            review.extend(got["review"])
+            if got["gift_cards"]:
+                info.append(f"{STORE_LABELS[store]}: {_eur(got['gift_cards'])} pagati con buoni regalo, non contati.")
+            if got["excluded_tagged"]:
+                info.append(f"{STORE_LABELS[store]}: {got['excluded_tagged']} ordini B2B/B2D con incassi nel mese, esclusi.")
+            status = {"status": "ok", "detail": f"letto da {STORE_LABELS[store]}"}
+        for column in columns:
+            sources[column] = status
+    sources["sumup"] = {"status": "missing", "detail": "non ancora collegato: colonna da compilare a mano"}
+    flatpay = (uploads or {}).get("flatpay")
+    if not flatpay:
+        sources["flatpay"] = {"status": "missing",
+                              "detail": "file del mese non caricato: scaricalo dal portale Flatpay e caricalo qui"}
+    else:
+        for day, amount in (flatpay.get("days") or {}).items():
+            value = _amount(amount)
+            if str(day).isdigit() and int(day) in cells and value is not None:
+                cells[int(day)]["flatpay"] = value.quantize(CENT, rounding=ROUND_HALF_UP)
+        review.extend(flatpay.get("review") or [])
+        when = str(flatpay.get("uploaded_at") or "")[:10]
+        when = "/".join(reversed(when.split("-"))) if when else "?"
+        sources["flatpay"] = {"status": "ok", "detail": f"dal file Flatpay caricato il {when} "
+                              f"({int(flatpay.get('counted') or 0)} vendite completate)"}
+        for note in flatpay.get("notes") or []:
+            info.append(f"Flatpay: {note}.")
+
+    ready = {c for c, s in sources.items() if s["status"] == "ok"}
+    rows = []
+    for day in range(1, n_days + 1):
+        values = {c: (float(cells[day][c]) if c in cells[day] else None) for c in COLUMN_KEYS if c in ready}
+        rows.append({"day": day, "values": values})
+    totals = {c: float(sum((cells[d].get(c, ZERO) for d in cells), ZERO)) for c in COLUMN_KEYS if c in ready}
+    sake = sum((Decimal(str(totals[c])) for c, _, flow in COLUMNS if flow == "sake" and c in totals), ZERO)
+    corsi = sum((Decimal(str(totals[c])) for c, _, flow in COLUMNS if flow == "corsi" and c in totals), ZERO)
+    stamp = generated_at or datetime.now(timezone.utc)
+    return {
+        "month": f"{year:04d}-{month_n:02d}", "label": month_label(year, month_n), "days": n_days,
+        "columns": [{"key": k, "label": lab, "flow": flow, **sources[k]} for k, lab, flow in COLUMNS],
+        "rows": rows, "totals": totals,
+        "total": float(sake + corsi), "corr_sake": float(sake), "corr_corsi": float(corsi),
+        "complete": len(ready) == len(COLUMNS),
+        "missing": [lab for k, lab, _ in COLUMNS if k not in ready],
+        "review": review, "info": info,
+        "generated_at": stamp.astimezone(ZoneInfo(tz_name)).strftime("%d/%m/%Y %H:%M"),
+    }
+
+
+def _eur(value) -> str:
+    text = f"{Decimal(str(value)):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"{text} €"
+
+
+def _plain(text) -> str:
+    """Un nome d'ordine o di circuito non deve mai diventare una formula."""
+    text = str(text if text is not None else "")
+    return "'" + text if text[:1] in ("=", "+", "-", "@") else text
+
+
+def filename(report: dict) -> str:
+    return f"corrispettivi-{report['month']}.xlsx"
+
+
+def to_xlsx(report: dict) -> bytes:
+    """Il foglio del mese nella forma di «corrispettivi SC»: giorni in riga,
+    circuiti in colonna (B–J), totale (K), corr.sake (M), corr.corsi (N), note
+    (O); riga 34 con le somme. Le somme sono FORMULE, come nel foglio."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    year, month_n = parse_month(report["month"])
+    wb = Workbook()
+    ws = wb.active
+    ws.title = MONTHS_SHORT[month_n - 1].lower()
+    bold = Font(bold=True)
+    grey = PatternFill("solid", fgColor="EEEEEE")
+    letters = {key: get_column_letter(i + 2) for i, key in enumerate(COLUMN_KEYS)}   # B..J
+    by_key = {c["key"]: c for c in report["columns"]}
+
+    for key, label, _flow in COLUMNS:
+        cell = ws[f"{letters[key]}1"]
+        cell.value = label
+        cell.font = bold
+        if by_key[key]["status"] != "ok":
+            cell.fill = grey
+    ws["K1"], ws["M1"], ws["N1"], ws["O1"] = MONTHS_SHORT[month_n - 1], "corr.sake", "corr.corsi", "note"
+    for ref in ("K1", "M1", "N1", "O1"):
+        ws[ref].font = bold
+
+    sake = [letters[k] for k, _, flow in COLUMNS if flow == "sake"]
+    corsi = [letters[k] for k, _, flow in COLUMNS if flow == "corsi"]
+    for row in report["rows"]:
+        r = row["day"] + 1
+        ws[f"A{r}"] = row["day"]
+        for key, value in row["values"].items():
+            if value is not None and value != 0:
+                ws[f"{letters[key]}{r}"] = round(value, 2)
+        ws[f"K{r}"] = f"=SUM(B{r}:J{r})"
+        ws[f"M{r}"] = "=" + "+".join(f"{c}{r}" for c in sake)
+        ws[f"N{r}"] = "=" + "+".join(f"{c}{r}" for c in corsi)
+    for col in list(letters.values()) + ["K", "M", "N"]:
+        ws[f"{col}34"] = f"=SUM({col}2:{col}32)"
+        ws[f"{col}34"].font = bold
+        for r in range(2, 35):
+            ws[f"{col}{r}"].number_format = "#,##0.00"
+
+    note_row = 2
+    missing = [c for c in report["columns"] if c["status"] != "ok"]
+    for c in missing:
+        ws[f"O{note_row}"] = f"{c['label']}: {c['detail']}"
+        note_row += 1
+    for line in report["info"]:
+        ws[f"O{note_row}"] = line
+        note_row += 1
+    ws["A36"] = f"Corrispettivi di {report['label']} — generato il {report['generated_at']} dalla piattaforma Recupero crediti."
+    ws["A37"] = ("ATTENZIONE: prospetto INCOMPLETO, mancano: " + ", ".join(report["missing"]) + "."
+                 if not report["complete"] else "Tutte le fonti sono state lette.")
+    ws["A37"].font = bold
+    ws.column_dimensions["A"].width = 5
+    for col in list(letters.values()) + ["K", "M", "N"]:
+        ws.column_dimensions[col].width = 13
+    ws.column_dimensions["O"].width = 60
+    ws.freeze_panes = "B2"
+
+    if report["review"]:
+        rv = wb.create_sheet("da verificare")
+        rv.append(["Negozio", "Ordine", "Giorno", "Circuito", "Importo", "Perché non è nel prospetto"])
+        for cell in rv[1]:
+            cell.font = bold
+        for item in report["review"]:
+            day = datetime.strptime(item["day"], "%Y-%m-%d").strftime("%d/%m/%Y") if item["day"] else "—"
+            rv.append([_plain(item["store"]), _plain(item["order"]), day, _plain(item["gateway"]), item["amount"], item["why"]])
+        for col, width in zip("ABCDEF", (22, 12, 12, 18, 12, 70)):
+            rv.column_dimensions[col].width = width
+        for row in rv.iter_rows(min_row=2, min_col=5, max_col=5):
+            row[0].number_format = "#,##0.00"
+            row[0].alignment = Alignment(horizontal="right")
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    return buffer.getvalue()
+
+
+# ── Letture ──────────────────────────────────────────────────────────────
+
+def _store_settings(cfg) -> Dict[str, Optional[dict]]:
+    from backend.shopify_token import get_shopify_token
+    sake = None
+    if cfg.SHOPIFY_STORE_URL and (cfg.SHOPIFY_ACCESS_TOKEN or (cfg.SHOPIFY_CLIENT_ID and cfg.SHOPIFY_CLIENT_SECRET)):
+        sake = {"url": cfg.SHOPIFY_STORE_URL, "token": get_shopify_token}
+    ssa = None
+    ssa_url = getattr(cfg, "SHOPIFY_SSA_STORE_URL", "")
+    ssa_token = getattr(cfg, "SHOPIFY_SSA_ACCESS_TOKEN", "")
+    if ssa_url and ssa_token:
+        ssa = {"url": ssa_url, "token": lambda: ssa_token}
+    return {"sake": sake, "ssa": ssa}
+
+
+def load_stores(month: str, cfg=None, reader_factory=None) -> Dict[str, dict]:
+    """Legge i negozi collegati. Un negozio che non risponde diventa
+    {"error": ...}: il prospetto lo dichiara, non lo azzera."""
+    from backend.config import config as default_cfg
+    from backend.connectors.shopify_transactions import ShopifyReadError, ShopifyTransactionsReader
+    cfg = cfg or default_cfg
+    year, month_n = parse_month(month)
+    # Un giorno di margine: il filtro di Shopify ragiona nel fuso del negozio.
+    since = date(year, month_n, 1) - timedelta(days=1)
+    out: Dict[str, dict] = {}
+    for store, settings in _store_settings(cfg).items():
+        if settings is None:
+            out[store] = {"missing": True}
+            continue
+        reader = None
+        try:
+            reader = (reader_factory or ShopifyTransactionsReader)(settings["url"], settings["token"], cfg.SHOPIFY_API_VERSION)
+            out[store] = {"orders": reader.fetch_orders_updated_since(since)}
+        except ShopifyReadError as e:
+            logger.error("Corrispettivi: %s non letto (%s)", STORE_LABELS[store], e)
+            out[store] = {"error": str(e)}
+        except Exception as e:
+            logger.error("Corrispettivi: %s non letto (%s)", STORE_LABELS[store], type(e).__name__)
+            out[store] = {"error": "lettura non riuscita"}
+        finally:
+            try:
+                if reader is not None:
+                    reader.close()
+            except Exception:
+                pass
+    return out
+
+
+def load_uploads(session, month: str) -> Dict[str, dict]:
+    """Le colonne che arrivano da un file caricato (non da un collegamento)."""
+    from backend.engine import corrispettivi_flatpay as flatpay
+    year, month_n = parse_month(month)
+    got = flatpay.load_upload(session, f"{year:04d}-{month_n:02d}")
+    return {"flatpay": got} if got else {}
+
+
+def generate(month: str, cfg=None, reader_factory=None, uploads: Optional[Dict[str, dict]] = None) -> dict:
+    from backend.config import config as default_cfg
+    cfg = cfg or default_cfg
+    parse_month(month)
+    return build_report(month, load_stores(month, cfg, reader_factory), getattr(cfg, "TIMEZONE", "Europe/Rome"),
+                        uploads=uploads)
+
+
+# ── Invio mensile ────────────────────────────────────────────────────────
+
+SENT_KEY = "corrispettivi_sent"
+
+
+def recipients(cfg) -> List[str]:
+    from backend.engine.reminder_email import normalize_email
+    out: List[str] = []
+    for part in (getattr(cfg, "CORRISPETTIVI_EMAIL_TO", "") or "").replace(";", ",").split(","):
+        email = normalize_email(part)
+        if email and email not in out:
+            out.append(email)
+    return out
+
+
+def compose_email(report: dict) -> dict:
+    lines = [f"In allegato i corrispettivi di {report['label']}.", ""]
+    lines.append(f"Totale: {_eur(report['total'])} — corr.sake {_eur(report['corr_sake'])}, corr.corsi {_eur(report['corr_corsi'])}.")
+    if not report["complete"]:
+        lines += ["", "ATTENZIONE: il prospetto è INCOMPLETO. Colonne non compilate dalla piattaforma:"]
+        lines += [f"  - {c['label']}: {c['detail']}" for c in report["columns"] if c["status"] != "ok"]
+    if report["review"]:
+        lines += ["", f"{len(report['review'])} movimenti non classificati NON sono nei totali: "
+                      "sono elencati nel foglio «da verificare»."]
+    lines += [""] + report["info"] if report["info"] else []
+    lines += ["", "Regola: incassi degli ordini Shopify senza tag B2B/B2D, per circuito di pagamento, nel giorno "
+                  "dell'incasso; i rimborsi sono in negativo.", "", "Messaggio automatico della piattaforma Recupero crediti."]
+    subject = f"Corrispettivi {report['label']}" + ("" if report["complete"] else " (INCOMPLETO)")
+    return {"subject": subject, "text": "\n".join(lines)}
+
+
+def send_monthly(session, *, today: Optional[date] = None, cfg=None, mailer=None, reader_factory=None,
+                 month: Optional[str] = None) -> dict:
+    """Dal giorno 5: manda il prospetto del mese precedente, UNA volta sola
+    (ricordata in sync_state). Mai un'eccezione verso lo scheduler."""
+    from backend.config import config as default_cfg
+    from backend.database import SyncState
+    from backend.engine.format import italian_today
+    cfg = cfg or default_cfg
+    out = {"sent": False, "month": None, "skipped": None, "to": []}
+    try:
+        if not getattr(cfg, "CORRISPETTIVI_EMAIL_ENABLED", False):
+            out["skipped"] = "invio automatico spento (CORRISPETTIVI_EMAIL_ENABLED)"
+            return out
+        today = today or italian_today()
+        if month is None and today.day < int(getattr(cfg, "CORRISPETTIVI_EMAIL_DAY", 5)):
+            out["skipped"] = "non è ancora il giorno dell'invio"
+            return out
+        month = month or previous_month(today)
+        out["month"] = month
+        row = session.query(SyncState).filter(SyncState.key == SENT_KEY).first()
+        sent = list((row.result or {}).get("months") or []) if row is not None and isinstance(row.result, dict) else []
+        if month in sent:
+            out["skipped"] = "già inviato"
+            return out
+        to = recipients(cfg)
+        out["to"] = to
+        if not to or not cfg.RESEND_API_KEY:
+            out["skipped"] = "destinatario o chiave email mancanti"
+            return out
+        report = generate(month, cfg, reader_factory, uploads=load_uploads(session, month))
+        if any(c["status"] == "error" for c in report["columns"]):
+            # Un negozio collegato che oggi non risponde: non si manda un
+            # prospetto bucato, si riprova al prossimo giro.
+            out["skipped"] = "una fonte collegata non ha risposto: si riprova"
+            return out
+        msg = compose_email(report)
+        own = mailer is None
+        if own:
+            from backend.connectors.resend_mail import ResendMailer
+            mailer = ResendMailer(cfg.RESEND_API_KEY, getattr(cfg, "RESEND_API_URL", None))
+        try:
+            mailer.send(sender=cfg.REMINDER_EMAIL_FROM, to=to, subject=msg["subject"], text=msg["text"],
+                        attachments=[(filename(report), to_xlsx(report))], idempotency_key=f"corrispettivi-{month}")
+        finally:
+            if own:
+                mailer.close()
+        row = row or SyncState(key=SENT_KEY)
+        row.last_sync = datetime.utcnow()
+        row.result = {"months": (sent + [month])[-36:]}
+        session.add(row)
+        session.commit()
+        out["sent"] = True
+        logger.info("Corrispettivi %s inviati a %d destinatari", month, len(to))
+    except Exception as e:
+        logger.error("Corrispettivi: invio non riuscito (%s)", type(e).__name__, exc_info=True)
+        out["skipped"] = "errore"
+        try:
+            session.rollback()
+        except Exception:
+            pass
+    return out
