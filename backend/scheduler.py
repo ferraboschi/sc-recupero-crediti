@@ -198,6 +198,10 @@ def run_corrispettivi_job():
         logger.error(f"Corrispettivi job failed: {type(e).__name__}", exc_info=True)
         return {"error": type(e).__name__}
     try:
+        from backend.engine.corrispettivi import check_sources
+        checked = check_sources(session)
+        if checked.get("alerted"):
+            logger.info("Corrispettivi: avviso fonti inviato per %s", checked.get("month"))
         return send_monthly(session)
     except Exception as e:
         logger.error(f"Corrispettivi job failed: {type(e).__name__}", exc_info=True)
