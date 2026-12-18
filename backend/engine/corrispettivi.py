@@ -177,10 +177,11 @@ def tally_store(orders: List[dict], store: str, year: int, month: int, tz_name: 
 
 
 def build_report(month: str, stores: Dict[str, dict], tz_name: str = "Europe/Rome",
-                 generated_at: Optional[datetime] = None) -> dict:
+                 generated_at: Optional[datetime] = None, uploads: Optional[Dict[str, dict]] = None) -> dict:
     """Il prospetto del mese a partire da ciò che ogni negozio ha dato.
     `stores[negozio]` = {"orders": [...]} oppure {"error": "motivo"} oppure
-    {"missing": True} (non collegato)."""
+    {"missing": True} (non collegato). `uploads[colonna]` = ciò che è stato
+    caricato da file per quel mese (oggi: Flatpay)."""
     year, month_n = parse_month(month)
     n_days = calendar.monthrange(year, month_n)[1]
     cells: Dict[int, Dict[str, Decimal]] = {d: {} for d in range(1, n_days + 1)}
@@ -208,8 +209,23 @@ def build_report(month: str, stores: Dict[str, dict], tz_name: str = "Europe/Rom
             status = {"status": "ok", "detail": f"letto da {STORE_LABELS[store]}"}
         for column in columns:
             sources[column] = status
-    for column in ("sumup", "flatpay"):
-        sources[column] = {"status": "missing", "detail": "non ancora collegato: colonna da compilare a mano"}
+    sources["sumup"] = {"status": "missing", "detail": "non ancora collegato: colonna da compilare a mano"}
+    flatpay = (uploads or {}).get("flatpay")
+    if not flatpay:
+        sources["flatpay"] = {"status": "missing",
+                              "detail": "file del mese non caricato: scaricalo dal portale Flatpay e caricalo qui"}
+    else:
+        for day, amount in (flatpay.get("days") or {}).items():
+            value = _amount(amount)
+            if str(day).isdigit() and int(day) in cells and value is not None:
+                cells[int(day)]["flatpay"] = value.quantize(CENT, rounding=ROUND_HALF_UP)
+        review.extend(flatpay.get("review") or [])
+        when = str(flatpay.get("uploaded_at") or "")[:10]
+        when = "/".join(reversed(when.split("-"))) if when else "?"
+        sources["flatpay"] = {"status": "ok", "detail": f"dal file Flatpay caricato il {when} "
+                              f"({int(flatpay.get('counted') or 0)} vendite completate)"}
+        for note in flatpay.get("notes") or []:
+            info.append(f"Flatpay: {note}.")
 
     ready = {c for c, s in sources.items() if s["status"] == "ok"}
     rows = []
@@ -375,11 +391,20 @@ def load_stores(month: str, cfg=None, reader_factory=None) -> Dict[str, dict]:
     return out
 
 
-def generate(month: str, cfg=None, reader_factory=None) -> dict:
+def load_uploads(session, month: str) -> Dict[str, dict]:
+    """Le colonne che arrivano da un file caricato (non da un collegamento)."""
+    from backend.engine import corrispettivi_flatpay as flatpay
+    year, month_n = parse_month(month)
+    got = flatpay.load_upload(session, f"{year:04d}-{month_n:02d}")
+    return {"flatpay": got} if got else {}
+
+
+def generate(month: str, cfg=None, reader_factory=None, uploads: Optional[Dict[str, dict]] = None) -> dict:
     from backend.config import config as default_cfg
     cfg = cfg or default_cfg
     parse_month(month)
-    return build_report(month, load_stores(month, cfg, reader_factory), getattr(cfg, "TIMEZONE", "Europe/Rome"))
+    return build_report(month, load_stores(month, cfg, reader_factory), getattr(cfg, "TIMEZONE", "Europe/Rome"),
+                        uploads=uploads)
 
 
 # ── Invio mensile ────────────────────────────────────────────────────────
@@ -442,7 +467,7 @@ def send_monthly(session, *, today: Optional[date] = None, cfg=None, mailer=None
         if not to or not cfg.RESEND_API_KEY:
             out["skipped"] = "destinatario o chiave email mancanti"
             return out
-        report = generate(month, cfg, reader_factory)
+        report = generate(month, cfg, reader_factory, uploads=load_uploads(session, month))
         if any(c["status"] == "error" for c in report["columns"]):
             # Un negozio collegato che oggi non risponde: non si manda un
             # prospetto bucato, si riprova al prossimo giro.

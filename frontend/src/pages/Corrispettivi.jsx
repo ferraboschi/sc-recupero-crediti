@@ -23,6 +23,8 @@ export default function Corrispettivi() {
   const [loading, setLoading] = useState(false)
   const [downloading, setDownloading] = useState(false)
   const [message, setMessage] = useState('')
+  const [uploading, setUploading] = useState(false)
+  const [uploadNote, setUploadNote] = useState('')
 
   useEffect(() => {
     let alive = true
@@ -71,6 +73,28 @@ export default function Corrispettivi() {
     }
   }, [month])
 
+  const caricaFlatpay = useCallback(async (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file || !month) return
+    setUploading(true)
+    setUploadNote('')
+    try {
+      const body = new FormData()
+      body.append('file', file)
+      const resp = await client.post('/corrispettivi/flatpay', body, { params: { month }, timeout: 60000 })
+      const d = resp.data
+      setUploadNote(`Flatpay ${month}: ${d.counted} vendite, ${fmt(d.total)} €`
+        + (d.review ? `, ${d.review} righe da verificare` : '') + '. Premi «Genera» per vederle nel prospetto.')
+    } catch (err) {
+      const detail = err?.response?.data?.detail
+      setUploadNote(typeof detail === 'string' && err?.response?.status === 422
+        ? `File non caricato. ${detail}` : 'File non caricato, riprova.')
+    } finally {
+      setUploading(false)
+    }
+  }, [month])
+
   const stale = report && report.month !== month
   const email = status?.email
 
@@ -107,6 +131,16 @@ export default function Corrispettivi() {
           <p className="text-xs text-txt-secondary mt-3 min-h-[1rem]">
             {message || (stale ? 'Il prospetto qui sotto è di un altro mese: premi «Genera».' : '')}
           </p>
+          <div className="mt-3 pt-3 border-t border-dark-border flex flex-wrap items-center gap-3">
+            <label className={`sc-btn-secondary cursor-pointer ${uploading || !month ? 'opacity-50 pointer-events-none' : ''}`}>
+              {uploading ? 'Carico…' : 'Carica file Flatpay'}
+              <input type="file" accept=".xlsx" className="hidden" onChange={caricaFlatpay} disabled={uploading || !month} />
+            </label>
+            <span className="text-xs text-txt-muted">
+              Dal portale Flatpay: Transazioni → mese intero → Scarica → Excel. Vale per il mese scelto qui sopra.
+            </span>
+          </div>
+          <p className="text-xs text-txt-secondary mt-2 min-h-[1rem]">{uploadNote}</p>
           {email && (
             <p className="text-xs text-txt-muted mt-1">
               {email.enabled
