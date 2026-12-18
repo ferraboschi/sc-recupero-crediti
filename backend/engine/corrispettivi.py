@@ -510,7 +510,7 @@ def _store_settings(cfg) -> Dict[str, Optional[dict]]:
     return {"sake": sake, "ssa": ssa}
 
 
-def load_stores(month: str, cfg=None, reader_factory=None) -> Dict[str, dict]:
+def load_stores(month: str, cfg=None, reader_factory=None, today: Optional[date] = None) -> Dict[str, dict]:
     """Legge i negozi collegati. Un negozio che non risponde diventa
     {"error": ...}: il prospetto lo dichiara, non lo azzera."""
     from backend.config import config as default_cfg
@@ -523,6 +523,11 @@ def load_stores(month: str, cfg=None, reader_factory=None) -> Dict[str, dict]:
     for store, settings in _store_settings(cfg).items():
         if settings is None:
             out[store] = {"missing": True}
+            continue
+        history = int(getattr(cfg, "SHOPIFY_SSA_HISTORY_DAYS", 0) or 0) if store == "ssa" else 0
+        if history and date(year, month_n, 1) < (today or date.today()) - timedelta(days=history):
+            # Shopify restituirebbe solo una parte del mese, senza dirlo.
+            out[store] = {"error": f"mese troppo vecchio, questo negozio si legge solo per gli ultimi {history} giorni"}
             continue
         # Con un token a scadenza (app del Dev Dashboard) un rifiuto può voler
         # dire «token non più valido»: lo si dimentica e si riprova UNA volta.
