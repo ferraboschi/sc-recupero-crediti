@@ -26,7 +26,7 @@ MAX_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 50000
 REQUIRED = ["Data", "Tipologia", "Valuta", "Importo", "Stato", "Nome terminale"]
 CENT = Decimal("0.01")
-FILE_RANGE = re.compile(r"(\d{4})-(\d{2})-(\d{2})-(\d{4})-(\d{2})-(\d{2})")
+FILE_RANGE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})-(\d{4})-(\d{2})-(\d{2})(?!\d)")
 
 
 class FlatpayFileError(ValueError):
@@ -49,7 +49,9 @@ def parse_report(data: bytes, year: int, month: int, *, terminals: Iterable[str]
         raise FlatpayFileError("File vuoto o troppo grande.")
     try:
         wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-        rows = list(wb.worksheets[0].iter_rows(values_only=True, max_row=MAX_ROWS + 2))
+        ws = wb.worksheets[0]
+        ws.reset_dimensions()      # la dimensione dichiarata nel file può essere sbagliata
+        rows = list(ws.iter_rows(values_only=True, max_row=MAX_ROWS + 2))
     except Exception:
         raise FlatpayFileError("Il file non è un Excel leggibile: serve il «Report transazioni» esportato da Flatpay.")
     if not rows:
@@ -64,19 +66,21 @@ def parse_report(data: bytes, year: int, month: int, *, terminals: Iterable[str]
 
     n_days = calendar.monthrange(year, month)[1]
     first, last = date(year, month, 1), date(year, month, n_days)
-    period_checked = False
+    # Il periodo sta SOLO nel nome del file: senza, un'esportazione di mezzo
+    # mese sembrerebbe un mese intero. Quindi il nome non si cambia.
     m = FILE_RANGE.search(filename or "")
-    if m:
-        try:
-            start = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-            end = date(int(m.group(4)), int(m.group(5)), int(m.group(6)))
-        except ValueError:
-            start = end = None
-        if start is not None:
-            if start != first or end != last:
-                raise FlatpayFileError(f"Il file copre dal {start:%d/%m/%Y} al {end:%d/%m/%Y}: serve il mese intero, "
-                                       f"dal {first:%d/%m/%Y} al {last:%d/%m/%Y}.")
-            period_checked = True
+    try:
+        start = date(int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+        end = date(int(m.group(4)), int(m.group(5)), int(m.group(6))) if m else None
+    except ValueError:
+        start = end = None
+    if start is None:
+        raise FlatpayFileError("Il nome del file non dice il periodo: scaricalo di nuovo dal portale Flatpay senza "
+                               "rinominarlo (Report_transazioni_AAAA-MM-GG-AAAA-MM-GG.xlsx).")
+    if start != first or end != last:
+        raise FlatpayFileError(f"Il file copre dal {start:%d/%m/%Y} al {end:%d/%m/%Y}: serve il mese intero, "
+                               f"dal {first:%d/%m/%Y} al {last:%d/%m/%Y}.")
+    period_checked = True
 
     allowed = {str(t).strip() for t in terminals if str(t).strip()}
     days: Dict[int, Decimal] = {}
@@ -92,7 +96,7 @@ def parse_report(data: bytes, year: int, month: int, *, terminals: Iterable[str]
         if row is None or all(c is None or _text(c) == "" for c in row):
             continue
         when = cell(row, "Data")
-        if _text(row[0]).lower() == "totale":
+        if _text(row[0]).lower().startswith("totale"):
             raw = cell(row, "Importo")
             if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
                 stated_total = Decimal(str(raw))
@@ -109,7 +113,7 @@ def parse_report(data: bytes, year: int, month: int, *, terminals: Iterable[str]
         kind, state, currency = _text(cell(row, "Tipologia")), _text(cell(row, "Stato")), _text(cell(row, "Valuta"))
         raw = cell(row, "Importo")
         amount = None
-        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and abs(raw) < 1e9:
             amount = Decimal(str(raw)).quantize(CENT, rounding=ROUND_HALF_UP)
 
         def to_review(why):
@@ -135,9 +139,13 @@ def parse_report(data: bytes, year: int, month: int, *, terminals: Iterable[str]
 
     total = sum(days.values(), Decimal("0"))
     notes: List[str] = []
-    if not period_checked:
-        notes.append("il nome del file non dice il periodo: non si può verificare che copra tutto il mese")
-    if stated_total is not None and stated_total.quantize(CENT, rounding=ROUND_HALF_UP) != total:
+    if stated_total is None:
+        # Il file di Flatpay finisce sempre con la riga «Totale»: se manca, è
+        # stato tagliato o modificato.
+        raise FlatpayFileError("Nel file manca la riga finale «Totale»: sembra incompleto. Scaricalo di nuovo dal portale.")
+    if counted == 0 and review:
+        raise FlatpayFileError("Nessuna riga del file si legge come vendita completata: il formato non è quello atteso.")
+    if stated_total.quantize(CENT, rounding=ROUND_HALF_UP) != total:
         notes.append(f"il totale scritto nel file ({stated_total}) è diverso dalla somma delle vendite completate ({total})")
     return {
         "days": {str(d): float(v) for d, v in sorted(days.items())},

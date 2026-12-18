@@ -315,3 +315,67 @@ def test_scheduler_job_never_raises(monkeypatch):
     monkeypatch.setattr("backend.database.get_session_direct", lambda: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr("backend.engine.corrispettivi.send_monthly", lambda session: (_ for _ in ()).throw(RuntimeError("x")))
     assert sched.run_corrispettivi_job() == {"error": "RuntimeError"}
+
+
+def test_ssa_store_can_use_a_dev_dashboard_app_and_never_leaks_the_secret():
+    from backend.connectors import shopify_app_token as tok
+    tok._cache.clear()
+    calls = []
+
+    class Resp:
+        def __init__(self, status, body):
+            self.status_code, self._body = status, body
+
+        def json(self):
+            return self._body
+
+    def post(url, json, timeout):
+        calls.append((url, json))
+        return Resp(200, {"access_token": "tok-1", "expires_in": 1000})
+
+    clock = [0.0]
+    args = ("https://ssa.example/", "id", "segreto-xyz")
+    assert tok.app_token(*args, post=post, now=lambda: clock[0]) == "tok-1"
+    assert tok.app_token(*args, post=post, now=lambda: clock[0]) == "tok-1" and len(calls) == 1
+    assert calls[0][0] == "https://ssa.example/admin/oauth/access_token" and calls[0][1]["grant_type"] == "client_credentials"
+    clock[0] = 800.0                                   # dentro il margine: si rinnova
+    tok.app_token(*args, post=post, now=lambda: clock[0])
+    assert len(calls) == 2
+    tok._cache.clear()
+    for bad in (lambda *a, **k: Resp(401, {}), lambda *a, **k: Resp(200, {"nope": 1}),
+                lambda *a, **k: (_ for _ in ()).throw(RuntimeError("segreto-xyz"))):
+        with pytest.raises(tok.AppTokenError) as e:
+            tok.app_token(*args, post=bad)
+        assert "segreto-xyz" not in str(e.value)
+
+    cfg = _cfg(SHOPIFY_SSA_STORE_URL="https://ssa.example", SHOPIFY_SSA_CLIENT_ID="id", SHOPIFY_SSA_CLIENT_SECRET="s")
+    assert corr._store_settings(cfg)["ssa"]["url"] == "https://ssa.example"
+    assert corr._store_settings(_cfg(SHOPIFY_SSA_STORE_URL="https://ssa.example", SHOPIFY_SSA_CLIENT_ID="id"))["ssa"] is None
+
+
+def test_a_refused_expiring_token_is_forgotten_and_the_read_retried_once():
+    from backend.connectors.shopify_transactions import ShopifyReadError
+    seen = {"reads": 0, "forgot": 0}
+
+    class Flaky:
+        def __init__(self, url, token, version):
+            pass
+
+        def fetch_orders_updated_since(self, since):
+            seen["reads"] += 1
+            if seen["reads"] == 1:
+                raise ShopifyReadError("richiesta non riuscita (HTTPStatusError)")
+            return []
+
+        def close(self):
+            pass
+
+    settings = {"sake": None, "ssa": {"url": "u", "token": lambda: "t", "invalidate": lambda: seen.__setitem__("forgot", seen["forgot"] + 1)}}
+    import pytest as _p
+    mp = _p.MonkeyPatch()
+    mp.setattr(corr, "_store_settings", lambda cfg: settings)
+    try:
+        out = corr.load_stores("2026-03", _cfg(), Flaky)
+    finally:
+        mp.undo()
+    assert out["ssa"] == {"orders": []} and seen == {"reads": 2, "forgot": 1} and out["sake"] == {"missing": True}

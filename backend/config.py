@@ -35,12 +35,16 @@ class Config:
     # sake è quello sopra; quello dei corsi (SSA) ha un token suo, di sola
     # lettura degli ordini. L'invio automatico (giorno 5, mese precedente) si
     # accende solo con CORRISPETTIVI_EMAIL_ENABLED=true.
-    SHOPIFY_SSA_STORE_URL = os.getenv("SHOPIFY_SSA_STORE_URL", "")
-    SHOPIFY_SSA_ACCESS_TOKEN = os.getenv("SHOPIFY_SSA_ACCESS_TOKEN", "")
+    SHOPIFY_SSA_STORE_URL = os.getenv("SHOPIFY_SSA_STORE_URL", "").strip().rstrip("/")
+    SHOPIFY_SSA_ACCESS_TOKEN = os.getenv("SHOPIFY_SSA_ACCESS_TOKEN", "").strip()
+    # App «Recupero Corrispettivi» del Dev Dashboard (sola lettura ordini).
+    SHOPIFY_SSA_CLIENT_ID = os.getenv("SHOPIFY_SSA_CLIENT_ID", "").strip()
+    SHOPIFY_SSA_CLIENT_SECRET = os.getenv("SHOPIFY_SSA_CLIENT_SECRET", "").strip()
     CORRISPETTIVI_EMAIL_ENABLED = os.getenv("CORRISPETTIVI_EMAIL_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
     # Terminali Flatpay di Sake Company: un file con altri terminali (lo stesso
     # accesso Flatpay vede anche un'altra azienda) viene rifiutato.
-    FLATPAY_TERMINALS = [t.strip() for t in os.getenv("FLATPAY_TERMINALS", "1854407205,1854407206").split(",") if t.strip()]
+    FLATPAY_TERMINALS = ([t.strip() for t in os.getenv("FLATPAY_TERMINALS", "").split(",") if t.strip()]
+                         or ["1854407205", "1854407206"])
     CORRISPETTIVI_EMAIL_TO = os.getenv("CORRISPETTIVI_EMAIL_TO", "fatture@sakecompany.com")
     _corr_day = os.getenv("CORRISPETTIVI_EMAIL_DAY", "5").strip()
     # Tra 1 e 28: un valore sbagliato non deve né fermare l'avvio né far saltare i mesi corti.

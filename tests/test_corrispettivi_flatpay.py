@@ -53,14 +53,15 @@ def test_march_matches_the_handwritten_sheet_to_the_cent():
 
 def test_refused_is_not_a_taking_and_what_is_unknown_goes_to_review():
     got = parse([row(5, 10.0), row(5, 22.0, state="Rifiutata"), row(6, 7.0, kind="Rimborso"),
-                 row(6, 9.0, state="In sospeso"), row(7, 5.0, currency="USD"), row(7, "boh"), row(7, 0)])
+                 row(6, 9.0, state="In sospeso"), row(7, 5.0, currency="USD"), row(7, "boh"), row(7, 0)], total=10.0)
     assert got["days"] == {"5": 10.0} and got["refused"] == 1 and got["counted"] == 1
     assert len(got["review"]) == 5 and all(r["store"] == "Flatpay" for r in got["review"])
     assert "rimborso" in got["review"][0]["why"]
 
 
 @pytest.mark.parametrize("rows,filename,header,needle", [
-    ([row(5, 10.0, month=4)], "x.xlsx", HEADER, "fuori dal mese"),
+    ([row(5, 10.0, month=4)], NAME, HEADER, "fuori dal mese"),
+    ([row(5, 10.0)], "export.xlsx", HEADER, "non dice il periodo"),
     ([row(5, 10.0)], "Report_transazioni_2026-03-01-2026-03-15.xlsx", HEADER, "mese intero"),
     ([row(5, 10.0)], "Report_transazioni_2026-04-01-2026-04-30.xlsx", HEADER, "mese intero"),
     ([row(5, 10.0, terminal="1854407202")], NAME, HEADER, "non è tra quelli di Sake Company"),
@@ -69,7 +70,7 @@ def test_refused_is_not_a_taking_and_what_is_unknown_goes_to_review():
 ])
 def test_a_wrong_file_is_refused_whole(rows, filename, header, needle):
     with pytest.raises(fp.FlatpayFileError) as e:
-        fp.parse_report(xlsx(rows, header=header), 2026, 3, terminals=[T1, T2], filename=filename)
+        fp.parse_report(xlsx(rows, header=header, total=10.0), 2026, 3, terminals=[T1, T2], filename=filename)
     assert needle in str(e.value)
 
 
@@ -77,8 +78,13 @@ def test_not_an_excel_empty_and_notes():
     for junk in (b"", b"ciao", b"x" * (fp.MAX_BYTES + 1)):
         with pytest.raises(fp.FlatpayFileError):
             fp.parse_report(junk, 2026, 3, terminals=[T1], filename=NAME)
-    got = parse([row(5, 10.0)], filename="export.xlsx", total=99.0)
-    assert not got["period_checked"] and len(got["notes"]) == 2
+    got = parse([row(5, 10.0)], filename="Report_transazioni_2026-03-01-2026-03-31 (1).xlsx", total=99.0)
+    assert got["period_checked"] and len(got["notes"]) == 1 and "diverso" in got["notes"][0]
+    for rows, total, needle in (([row(5, 10.0)], None, "manca la riga finale"),
+                                ([row(5, "dieci"), row(6, 1e300)], 0, "Nessuna riga")):
+        with pytest.raises(fp.FlatpayFileError) as e:
+            parse(rows, total=total)
+        assert needle in str(e.value)
 
 
 def test_report_fills_the_flatpay_column_only_when_a_file_was_uploaded(test_db_session):
