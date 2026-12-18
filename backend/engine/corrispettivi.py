@@ -24,7 +24,7 @@ import io
 import logging
 import re
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -58,6 +58,8 @@ MONTHS_IT = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "lugl
              "ottobre", "novembre", "dicembre"]
 MONTHS_SHORT = ["GEN", "FEB", "MAR", "APR", "MAG", "GIU", "LUG", "AGO", "SET", "OTT", "NOV", "DIC"]
 ZERO = Decimal("0")
+CENT = Decimal("0.01")
+MAX_TRANSACTIONS = 30    # come nel lettore (connectors/shopify_transactions.py)
 
 
 class BadMonth(ValueError):
@@ -83,9 +85,10 @@ def month_label(year: int, month: int) -> str:
 
 def _amount(value: Any) -> Optional[Decimal]:
     try:
-        return Decimal(str(value))
+        amount = Decimal(str(value))
     except (InvalidOperation, TypeError, ValueError):
         return None
+    return amount if amount.is_finite() else None
 
 
 def _local_day(processed_at: Any, tz: ZoneInfo) -> Optional[date]:
@@ -120,6 +123,13 @@ def tally_store(orders: List[dict], store: str, year: int, month: int, tz_name: 
         if order.get("test"):
             continue
         txs = order.get("transactions") or []
+        if len(txs) >= MAX_TRANSACTIONS:
+            # La lettura si ferma a MAX_TRANSACTIONS per ordine: non si conta
+            # un ordine di cui si potrebbe aver letto solo una parte, e lo si
+            # dice anche se nessuna delle transazioni lette cade nel mese.
+            review.append({"store": STORE_LABELS[store], "order": order.get("name") or "?", "day": None, "gateway": "—",
+                           "amount": None, "why": "ordine con troppe transazioni: da contare a mano"})
+            continue
         tags = {str(t).strip().lower() for t in (order.get("tags") or [])}
         relevant = []
         for tx in txs:
@@ -142,20 +152,14 @@ def tally_store(orders: List[dict], store: str, year: int, month: int, tz_name: 
         if tags & EXCLUDED_ORDER_TAGS:
             excluded += 1
             continue
-        if len(txs) >= 50:
-            # La lettura si ferma a 50 transazioni per ordine: non si conta
-            # un ordine di cui si potrebbe aver letto solo una parte.
-            for tx, _kind, day, amount, _c in relevant:
-                to_review(order, tx, day, amount, "ordine con troppe transazioni: da contare a mano")
-            continue
         for tx, kind, day, amount, currency in relevant:
             signed = amount if kind in MONEY_IN else -amount
             gateway = (tx.get("gateway") or "").strip().lower()
             if gateway in NOT_A_TAKING:
                 gift += signed
                 continue
-            if currency and currency != "EUR":
-                to_review(order, tx, day, signed, f"valuta {currency}")
+            if currency != "EUR":
+                to_review(order, tx, day, signed, f"valuta {currency or 'non indicata'}")
                 continue
             column = mapping.get(gateway)
             if column is None:
@@ -165,6 +169,9 @@ def tally_store(orders: List[dict], store: str, year: int, month: int, tz_name: 
                 continue
             cell = days.setdefault(day.day, {})
             cell[column] = cell.get(column, ZERO) + signed
+    for cell in days.values():          # al centesimo: video e file dicono lo stesso numero
+        for column in cell:
+            cell[column] = cell[column].quantize(CENT, rounding=ROUND_HALF_UP)
     review.sort(key=lambda r: (r["day"] or "", r["order"]))
     return {"days": days, "review": review, "gift_cards": gift, "excluded_tagged": excluded}
 
@@ -228,6 +235,12 @@ def build_report(month: str, stores: Dict[str, dict], tz_name: str = "Europe/Rom
 def _eur(value) -> str:
     text = f"{Decimal(str(value)):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
     return f"{text} €"
+
+
+def _plain(text) -> str:
+    """Un nome d'ordine o di circuito non deve mai diventare una formula."""
+    text = str(text if text is not None else "")
+    return "'" + text if text[:1] in ("=", "+", "-", "@") else text
 
 
 def filename(report: dict) -> str:
@@ -303,7 +316,7 @@ def to_xlsx(report: dict) -> bytes:
             cell.font = bold
         for item in report["review"]:
             day = datetime.strptime(item["day"], "%Y-%m-%d").strftime("%d/%m/%Y") if item["day"] else "—"
-            rv.append([item["store"], item["order"], day, item["gateway"], item["amount"], item["why"]])
+            rv.append([_plain(item["store"]), _plain(item["order"]), day, _plain(item["gateway"]), item["amount"], item["why"]])
         for col, width in zip("ABCDEF", (22, 12, 12, 18, 12, 70)):
             rv.column_dimensions[col].width = width
         for row in rv.iter_rows(min_row=2, min_col=5, max_col=5):

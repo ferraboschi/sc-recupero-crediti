@@ -13,15 +13,18 @@ from backend.connectors.base import BaseConnector
 
 logger = logging.getLogger(__name__)
 
-PAGE_SIZE = 100
-MAX_PAGES = 400          # 40.000 ordini: oltre, qualcosa non va e lo si dice
-MAX_TRANSACTIONS = 50    # per ordine; un ordine che ne ha di più viene segnalato
+# 25 ordini × 30 transazioni: sotto il tetto di costo di una singola query di
+# Shopify (1.000 punti).
+PAGE_SIZE = 25
+MAX_PAGES = 1600         # 40.000 ordini: oltre, qualcosa non va e lo si dice
+MAX_TRANSACTIONS = 30    # per ordine; un ordine che ne ha di più viene segnalato
 
 QUERY = """
 query Incassi($q: String!, $first: Int!, $after: String) {
   orders(first: $first, after: $after, query: $q, sortKey: UPDATED_AT) {
     pageInfo { hasNextPage endCursor }
     nodes {
+      id
       name
       test
       tags
@@ -50,17 +53,24 @@ class ShopifyTransactionsReader(BaseConnector):
     def fetch_orders_updated_since(self, since: date) -> List[Dict[str, Any]]:
         """Tutti gli ordini aggiornati da `since` in poi, con le transazioni.
         Lettura intera o errore: mai un elenco a metà."""
-        orders: List[Dict[str, Any]] = []
+        # Per id: un ordine aggiornato MENTRE si legge torna in una pagina
+        # successiva (l'elenco è ordinato per data di aggiornamento). Vale
+        # l'ultima copia: contarlo due volte raddoppierebbe l'incasso.
+        orders: Dict[str, Dict[str, Any]] = {}
         cursor: Optional[str] = None
         for _page in range(MAX_PAGES):
             data = self._query({"q": f"updated_at:>={since.isoformat()}", "first": PAGE_SIZE, "after": cursor})
             block = ((data.get("data") or {}).get("orders")) or None
             if block is None:
                 raise ShopifyReadError("risposta senza ordini")
-            orders.extend(block.get("nodes") or [])
+            for node in block.get("nodes") or []:
+                key = node.get("id")
+                if not key:
+                    raise ShopifyReadError("ordine senza identificativo")
+                orders[key] = node
             info = block.get("pageInfo") or {}
             if not info.get("hasNextPage"):
-                return orders
+                return list(orders.values())
             cursor = info.get("endCursor")
             if not cursor:
                 raise ShopifyReadError("paginazione interrotta")

@@ -118,6 +118,33 @@ def test_gift_cards_are_not_takings_and_unknown_money_goes_to_review_not_to_tota
     assert "manuale" in got["review"][0]["why"]
 
 
+def test_too_many_transactions_unreadable_amounts_and_missing_currency_go_to_review():
+    many = order("BIG", *[tx(SP, "2026-01-05T10:00:00Z", "1") for _ in range(corr.MAX_TRANSACTIONS)])
+    days, got = _days([many, order("NAN", tx(SP, "2026-03-05T10:00:00Z", "NaN")),
+                       order("CUR", tx(SP, "2026-03-05T10:00:00Z", "7", currency=None)),
+                       order("THIRD", tx(SP, "2026-03-05T10:00:00Z", "0.105"), tx(SP, "2026-03-05T11:00:00Z", "0.21"))])
+    assert days == {5: {"shopify": 0.32}}
+    assert sorted(r["order"] for r in got["review"]) == ["BIG", "CUR", "NAN"]
+
+
+def test_reader_counts_an_order_once_even_if_it_comes_back_on_a_later_page():
+    from backend.connectors import shopify_transactions as st
+    a = {"id": "gid://shopify/Order/1", "name": "A", "transactions": []}
+    a2 = dict(a, tags=["aggiornato"])
+    b = {"id": "gid://shopify/Order/2", "name": "B", "transactions": []}
+    pages = [{"data": {"orders": {"nodes": [a, b], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}}},
+             {"data": {"orders": {"nodes": [a2], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}]
+    reader = st.ShopifyTransactionsReader("https://x.example", lambda: "t", "2025-10")
+    seen = []
+    reader._query = lambda variables: (seen.append(variables), pages[len(seen) - 1])[1]
+    got = reader.fetch_orders_updated_since(date(2026, 2, 28))
+    assert got == [a2, b] and seen[0]["q"] == "updated_at:>=2026-02-28" and seen[1]["after"] == "c1"
+    reader._query = lambda variables: {"data": {"orders": None}}
+    with pytest.raises(st.ShopifyReadError):
+        reader.fetch_orders_updated_since(date(2026, 2, 28))
+    reader.close()
+
+
 def test_ssa_store_fills_the_ssa_columns_and_stripe_there_is_not_guessed():
     days, got = _days([order("S1", tx(SP, "2026-03-02T10:00:00Z", "1121"), tx(PP, "2026-03-02T11:00:00Z", "590")),
                        order("S2", tx(ST, "2026-03-02T10:00:00Z", "5"))], store="ssa")
@@ -172,6 +199,7 @@ def test_xlsx_has_the_shape_of_the_office_sheet():
     assert "INCOMPLETO" in ws["A37"].value and "Sumup" in ws["A37"].value and "Sumup" in ws["O2"].value
     rv = wb["da verificare"]
     assert [c.value for c in rv[2]][:5] == ["Shopify Sake Company", "M", "05/03/2026", "manual", 393.02]
+    assert corr._plain("=1+1") == "'=1+1" and corr._plain("SC24524") == "SC24524"
 
 
 def test_february_has_its_own_number_of_days():

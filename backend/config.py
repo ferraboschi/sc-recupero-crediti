@@ -39,7 +39,9 @@ class Config:
     SHOPIFY_SSA_ACCESS_TOKEN = os.getenv("SHOPIFY_SSA_ACCESS_TOKEN", "")
     CORRISPETTIVI_EMAIL_ENABLED = os.getenv("CORRISPETTIVI_EMAIL_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
     CORRISPETTIVI_EMAIL_TO = os.getenv("CORRISPETTIVI_EMAIL_TO", "fatture@sakecompany.com")
-    CORRISPETTIVI_EMAIL_DAY = int(os.getenv("CORRISPETTIVI_EMAIL_DAY", "5") or 5)
+    _corr_day = os.getenv("CORRISPETTIVI_EMAIL_DAY", "5").strip()
+    # Tra 1 e 28: un valore sbagliato non deve né fermare l'avvio né far saltare i mesi corti.
+    CORRISPETTIVI_EMAIL_DAY = min(max(int(_corr_day), 1), 28) if _corr_day.isdigit() else 5
 
     # Database
     # Use DATABASE_URL for PostgreSQL (Supabase) or fall back to SQLite
