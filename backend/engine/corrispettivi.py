@@ -6,7 +6,7 @@ LE REGOLE (decise dall'owner il 18/12/2026, verificate sul foglio di marzo
 - Contano gli incassi degli ordini Shopify che NON hanno il tag B2B né B2D:
   le vendite con fattura sono escluse dai corrispettivi.
 - La colonna è il CIRCUITO con cui l'ordine è stato pagato (Shopify Payments,
-  PayPal, Stripe, Satispay); il giorno è quello dell'incasso, in ora italiana.
+  PayPal, Stripe, Satispay; Scalapay sul negozio dei corsi); il giorno è quello dell'incasso, in ora italiana.
 - Un rimborso è un importo negativo nel giorno del rimborso.
 - Importi lordi: così come li ha pagati il cliente.
 - I buoni regalo usati per pagare non sono un incasso (lo è stata la vendita
@@ -15,6 +15,9 @@ LE REGOLE (decise dall'owner il 18/12/2026, verificate sul foglio di marzo
   NON entra nei totali e NON sparisce: finisce nell'elenco «Da verificare».
 - Una fonte non collegata o non leggibile resta VUOTA e dichiarata tale: mai
   uno zero che sembra un dato.
+- «cassa» (contanti) è una colonna A MANO per natura (stato «manual»): resta
+  vuota e lo dice, ma non rende «incompleto» il prospetto — altrimenti
+  l'avviso scatterebbe ogni mese e non direbbe più nulla.
 
 Colonne «corr.sake» / «corr.corsi»: la somma dei circuiti del sake e di
 quelli dei corsi (SSA), come nel foglio.
@@ -30,15 +33,18 @@ from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
-# (chiave, intestazione del foglio, flusso) — nell'ORDINE del foglio.
+# (chiave, intestazione del foglio, flusso) — nell'ORDINE del foglio di
+# novembre 2026, che l'owner indica come il più completo (18/12/2026).
 COLUMNS: List[Tuple[str, str, str]] = [
     ("paypal", "Paypal", "sake"),
     ("paypal_ssa", "Paypal SSA", "corsi"),
     ("stripe", "Stripe", "sake"),
+    ("scalapay_ssa", "Scalapay SSA", "corsi"),
     ("satispay", "Satispay", "sake"),
     ("satispay_ssa", "Satispay SSA", "corsi"),
-    ("sumup", "Sumup", "sake"),
     ("flatpay", "Flatpay", "sake"),
+    ("cassa", "cassa", "sake"),
+    ("sumup", "Sumup", "sake"),
     ("shopify_ssa", "Shopify SSA", "corsi"),
     ("shopify", "Shopify", "sake"),
 ]
@@ -47,7 +53,8 @@ COLUMN_KEYS = [k for k, _, _ in COLUMNS]
 # Circuito di Shopify → colonna, per negozio.
 STORE_GATEWAYS: Dict[str, Dict[str, str]] = {
     "sake": {"shopify_payments": "shopify", "paypal": "paypal", "stripe": "stripe", "satispay": "satispay"},
-    "ssa": {"shopify_payments": "shopify_ssa", "paypal": "paypal_ssa", "satispay": "satispay_ssa"},
+    "ssa": {"shopify_payments": "shopify_ssa", "paypal": "paypal_ssa", "satispay": "satispay_ssa",
+            "scalapay": "scalapay_ssa"},
 }
 STORE_LABELS = {"sake": "Shopify Sake Company", "ssa": "Shopify SSA"}
 EXCLUDED_ORDER_TAGS = {"b2b", "b2d"}
@@ -101,6 +108,57 @@ def _local_day(processed_at: Any, tz: ZoneInfo) -> Optional[date]:
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     return moment.astimezone(tz).date()
+
+
+SUMUP_LABEL = "SumUp"
+
+
+def tally_sumup(items: List[dict], year: int, month: int, tz_name: str = "Europe/Rome") -> dict:
+    """Gli incassi SumUp del mese: {days: {giorno: Decimal}, review: [...],
+    counted: n}. Puro. Conta SOLO i pagamenti andati a buon fine e mai
+    rimborsati; tutto ciò che è dubbio (rimborsi, storni, in sospeso, contanti
+    registrati nell'app, altra valuta) va in «Da verificare», fuori dai totali:
+    la documentazione non dice in che giorno e con che segno arriva un rimborso."""
+    tz = ZoneInfo(tz_name)
+    days: Dict[int, Decimal] = {}
+    review: List[dict] = []
+    counted = 0
+    for item in items or []:
+        status = str(item.get("status") or "").upper()
+        kind = str(item.get("type") or "").upper()
+        if status in ("FAILED", "CANCELLED"):
+            continue
+        day = _local_day(item.get("timestamp"), tz)
+        amount = _amount(item.get("amount"))
+        if day is not None and (day.year, day.month) != (year, month):
+            continue
+        raw_refunded = item.get("refunded_amount")
+        refunded = ZERO if raw_refunded in (None, "") else _amount(raw_refunded)
+        why = None
+        if day is None or amount is None or refunded is None:
+            why = "data o importo non leggibili"
+        elif kind != "PAYMENT":
+            why = "rimborso o storno su SumUp: da togliere a mano nel giorno giusto"
+        elif status == "REFUNDED" or refunded != ZERO:
+            why = "pagamento rimborsato (in tutto o in parte): da contare a mano"
+        elif status != "SUCCESSFUL":
+            why = "pagamento non concluso su SumUp"
+        elif str(item.get("payment_type") or "").upper() == "CASH":
+            why = "contanti registrati nell'app SumUp: da riportare a mano nella colonna «cassa»"
+        elif item.get("currency") != "EUR":
+            why = f"valuta {item.get('currency') or 'non indicata'}"
+        elif amount <= ZERO:
+            why = "importo non positivo"
+        if why:
+            review.append({"store": SUMUP_LABEL, "order": str(item.get("transaction_code") or item.get("id") or "?"),
+                           "day": day.isoformat() if day else None, "gateway": str(item.get("payment_type") or "—"),
+                           "amount": float(amount) if amount is not None else None, "why": why})
+            continue
+        days[day.day] = days.get(day.day, ZERO) + amount
+        counted += 1
+    days = {d: v.quantize(CENT, rounding=ROUND_HALF_UP) for d, v in days.items()}
+    review.sort(key=lambda r: (r["day"] or "", r["order"]))
+    return {"days": days, "review": review, "counted": counted}
 
 
 def tally_store(orders: List[dict], store: str, year: int, month: int, tz_name: str = "Europe/Rome") -> dict:
@@ -164,6 +222,7 @@ def tally_store(orders: List[dict], store: str, year: int, month: int, tz_name: 
             column = mapping.get(gateway)
             if column is None:
                 why = "pagamento manuale (bonifico o altro): non è un incasso di un circuito" if gateway == "manual" \
+                    else "contanti segnati su Shopify: da riportare a mano nella colonna «cassa»" if "cash" in gateway \
                     else "circuito non previsto nel foglio"
                 to_review(order, tx, day, signed, why)
                 continue
@@ -177,11 +236,13 @@ def tally_store(orders: List[dict], store: str, year: int, month: int, tz_name: 
 
 
 def build_report(month: str, stores: Dict[str, dict], tz_name: str = "Europe/Rome",
-                 generated_at: Optional[datetime] = None, uploads: Optional[Dict[str, dict]] = None) -> dict:
+                 generated_at: Optional[datetime] = None, uploads: Optional[Dict[str, dict]] = None,
+                 sumup: Optional[dict] = None) -> dict:
     """Il prospetto del mese a partire da ciò che ogni negozio ha dato.
     `stores[negozio]` = {"orders": [...]} oppure {"error": "motivo"} oppure
     {"missing": True} (non collegato). `uploads[colonna]` = ciò che è stato
-    caricato da file per quel mese (oggi: Flatpay)."""
+    caricato da file per quel mese (oggi: Flatpay). `sumup` = {"items": [...]}
+    oppure {"error": "motivo"}; assente = non collegato."""
     year, month_n = parse_month(month)
     n_days = calendar.monthrange(year, month_n)[1]
     cells: Dict[int, Dict[str, Decimal]] = {d: {} for d in range(1, n_days + 1)}
@@ -209,7 +270,17 @@ def build_report(month: str, stores: Dict[str, dict], tz_name: str = "Europe/Rom
             status = {"status": "ok", "detail": f"letto da {STORE_LABELS[store]}"}
         for column in columns:
             sources[column] = status
-    sources["sumup"] = {"status": "missing", "detail": "non ancora collegato: colonna da compilare a mano"}
+    if not sumup or sumup.get("missing"):
+        sources["sumup"] = {"status": "missing", "detail": "non ancora collegato: colonna da compilare a mano"}
+    elif sumup.get("error"):
+        sources["sumup"] = {"status": "error", "detail": f"SumUp non letto: {sumup['error']}"}
+    else:
+        got = tally_sumup(sumup.get("items") or [], year, month_n, tz_name)
+        for day, amount in got["days"].items():
+            cells[day]["sumup"] = amount
+        review.extend(got["review"])
+        sources["sumup"] = {"status": "ok", "detail": f"letto da SumUp ({got['counted']} pagamenti)"}
+    sources["cassa"] = {"status": "manual", "detail": "contanti: la piattaforma non li vede, colonna da compilare a mano"}
     flatpay = (uploads or {}).get("flatpay")
     if not flatpay:
         sources["flatpay"] = {"status": "missing",
@@ -241,8 +312,8 @@ def build_report(month: str, stores: Dict[str, dict], tz_name: str = "Europe/Rom
         "columns": [{"key": k, "label": lab, "flow": flow, **sources[k]} for k, lab, flow in COLUMNS],
         "rows": rows, "totals": totals,
         "total": float(sake + corsi), "corr_sake": float(sake), "corr_corsi": float(corsi),
-        "complete": len(ready) == len(COLUMNS),
-        "missing": [lab for k, lab, _ in COLUMNS if k not in ready],
+        "complete": all(s["status"] in ("ok", "manual") for s in sources.values()),
+        "missing": [lab for k, lab, _ in COLUMNS if sources[k]["status"] not in ("ok", "manual")],
         "review": review, "info": info,
         "generated_at": stamp.astimezone(ZoneInfo(tz_name)).strftime("%d/%m/%Y %H:%M"),
     }
@@ -265,8 +336,8 @@ def filename(report: dict) -> str:
 
 def to_xlsx(report: dict) -> bytes:
     """Il foglio del mese nella forma di «corrispettivi SC»: giorni in riga,
-    circuiti in colonna (B–J), totale (K), corr.sake (M), corr.corsi (N), note
-    (O); riga 34 con le somme. Le somme sono FORMULE, come nel foglio."""
+    circuiti in colonna (B–L), totale (M), corr.sake (O), corr.corsi (P), note
+    (R); riga 34 con le somme. Le somme sono FORMULE, come nel foglio."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -277,7 +348,12 @@ def to_xlsx(report: dict) -> bytes:
     ws.title = MONTHS_SHORT[month_n - 1].lower()
     bold = Font(bold=True)
     grey = PatternFill("solid", fgColor="EEEEEE")
-    letters = {key: get_column_letter(i + 2) for i, key in enumerate(COLUMN_KEYS)}   # B..J
+    letters = {key: get_column_letter(i + 2) for i, key in enumerate(COLUMN_KEYS)}   # B..L
+    n = len(COLUMN_KEYS)
+    first_col, last_col = get_column_letter(2), get_column_letter(n + 1)
+    # Come nel foglio: totale subito dopo i circuiti, una colonna vuota,
+    # corr.sake e corr.corsi, una colonna vuota, le note.
+    tot_col, sake_col, corsi_col, note_col = (get_column_letter(n + i) for i in (2, 4, 5, 7))
     by_key = {c["key"]: c for c in report["columns"]}
 
     for key, label, _flow in COLUMNS:
@@ -286,9 +362,10 @@ def to_xlsx(report: dict) -> bytes:
         cell.font = bold
         if by_key[key]["status"] != "ok":
             cell.fill = grey
-    ws["K1"], ws["M1"], ws["N1"], ws["O1"] = MONTHS_SHORT[month_n - 1], "corr.sake", "corr.corsi", "note"
-    for ref in ("K1", "M1", "N1", "O1"):
-        ws[ref].font = bold
+    for col, text in ((tot_col, MONTHS_SHORT[month_n - 1]), (sake_col, "corr.sake"), (corsi_col, "corr.corsi"),
+                      (note_col, "note")):
+        ws[f"{col}1"] = text
+        ws[f"{col}1"].font = bold
 
     sake = [letters[k] for k, _, flow in COLUMNS if flow == "sake"]
     corsi = [letters[k] for k, _, flow in COLUMNS if flow == "corsi"]
@@ -298,10 +375,10 @@ def to_xlsx(report: dict) -> bytes:
         for key, value in row["values"].items():
             if value is not None and value != 0:
                 ws[f"{letters[key]}{r}"] = round(value, 2)
-        ws[f"K{r}"] = f"=SUM(B{r}:J{r})"
-        ws[f"M{r}"] = "=" + "+".join(f"{c}{r}" for c in sake)
-        ws[f"N{r}"] = "=" + "+".join(f"{c}{r}" for c in corsi)
-    for col in list(letters.values()) + ["K", "M", "N"]:
+        ws[f"{tot_col}{r}"] = f"=SUM({first_col}{r}:{last_col}{r})"
+        ws[f"{sake_col}{r}"] = "=" + "+".join(f"{c}{r}" for c in sake)
+        ws[f"{corsi_col}{r}"] = "=" + "+".join(f"{c}{r}" for c in corsi)
+    for col in list(letters.values()) + [tot_col, sake_col, corsi_col]:
         ws[f"{col}34"] = f"=SUM({col}2:{col}32)"
         ws[f"{col}34"].font = bold
         for r in range(2, 35):
@@ -310,19 +387,19 @@ def to_xlsx(report: dict) -> bytes:
     note_row = 2
     missing = [c for c in report["columns"] if c["status"] != "ok"]
     for c in missing:
-        ws[f"O{note_row}"] = f"{c['label']}: {c['detail']}"
+        ws[f"{note_col}{note_row}"] = f"{c['label']}: {c['detail']}"
         note_row += 1
     for line in report["info"]:
-        ws[f"O{note_row}"] = line
+        ws[f"{note_col}{note_row}"] = line
         note_row += 1
     ws["A36"] = f"Corrispettivi di {report['label']} — generato il {report['generated_at']} dalla piattaforma Recupero crediti."
     ws["A37"] = ("ATTENZIONE: prospetto INCOMPLETO, mancano: " + ", ".join(report["missing"]) + "."
-                 if not report["complete"] else "Tutte le fonti sono state lette.")
+                 if not report["complete"] else "Tutte le fonti collegate sono state lette.")
     ws["A37"].font = bold
     ws.column_dimensions["A"].width = 5
-    for col in list(letters.values()) + ["K", "M", "N"]:
+    for col in list(letters.values()) + [tot_col, sake_col, corsi_col]:
         ws.column_dimensions[col].width = 13
-    ws.column_dimensions["O"].width = 60
+    ws.column_dimensions[note_col].width = 60
     ws.freeze_panes = "B2"
 
     if report["review"]:
@@ -408,6 +485,30 @@ def load_stores(month: str, cfg=None, reader_factory=None) -> Dict[str, dict]:
     return out
 
 
+def load_sumup(month: str, cfg=None, reader_factory=None) -> Optional[dict]:
+    """Le transazioni SumUp del mese (con un giorno di margine ai due capi:
+    il giorno giusto lo decide chi conta, in ora italiana). None = non
+    collegato; {"error": ...} = non letto, e il prospetto lo dichiara."""
+    from backend.config import config as default_cfg
+    from backend.connectors.sumup_transactions import SumupReadError, SumupReader
+    cfg = cfg or default_cfg
+    key = getattr(cfg, "SUMUP_API_KEY", "")
+    if not key:
+        return None
+    year, month_n = parse_month(month)
+    start = datetime(year, month_n, 1, tzinfo=timezone.utc) - timedelta(days=1)
+    end = datetime(year + (month_n == 12), month_n % 12 + 1, 1, tzinfo=timezone.utc) + timedelta(days=1)
+    try:
+        reader = (reader_factory or SumupReader)(key, getattr(cfg, "SUMUP_MERCHANT_CODE", ""))
+        return {"items": reader.fetch(start, end)}
+    except SumupReadError as e:
+        logger.error("Corrispettivi: SumUp non letto (%s)", e)
+        return {"error": str(e)}
+    except Exception as e:
+        logger.error("Corrispettivi: SumUp non letto (%s)", type(e).__name__)
+        return {"error": "lettura non riuscita"}
+
+
 def load_uploads(session, month: str) -> Dict[str, dict]:
     """Le colonne che arrivano da un file caricato (non da un collegamento)."""
     from backend.engine import corrispettivi_flatpay as flatpay
@@ -416,12 +517,13 @@ def load_uploads(session, month: str) -> Dict[str, dict]:
     return {"flatpay": got} if got else {}
 
 
-def generate(month: str, cfg=None, reader_factory=None, uploads: Optional[Dict[str, dict]] = None) -> dict:
+def generate(month: str, cfg=None, reader_factory=None, uploads: Optional[Dict[str, dict]] = None,
+             sumup_factory=None) -> dict:
     from backend.config import config as default_cfg
     cfg = cfg or default_cfg
     parse_month(month)
     return build_report(month, load_stores(month, cfg, reader_factory), getattr(cfg, "TIMEZONE", "Europe/Rome"),
-                        uploads=uploads)
+                        uploads=uploads, sumup=load_sumup(month, cfg, sumup_factory))
 
 
 # ── Invio mensile ────────────────────────────────────────────────────────
@@ -444,13 +546,14 @@ def compose_email(report: dict) -> dict:
     lines.append(f"Totale: {_eur(report['total'])} — corr.sake {_eur(report['corr_sake'])}, corr.corsi {_eur(report['corr_corsi'])}.")
     if not report["complete"]:
         lines += ["", "ATTENZIONE: il prospetto è INCOMPLETO. Colonne non compilate dalla piattaforma:"]
-        lines += [f"  - {c['label']}: {c['detail']}" for c in report["columns"] if c["status"] != "ok"]
+        lines += [f"  - {c['label']}: {c['detail']}" for c in report["columns"] if c["status"] not in ("ok", "manual")]
+    lines += ["", *[f"{c['label']}: {c['detail']}." for c in report["columns"] if c["status"] == "manual"]]
     if report["review"]:
         lines += ["", f"{len(report['review'])} movimenti non classificati NON sono nei totali: "
                       "sono elencati nel foglio «da verificare»."]
     lines += [""] + report["info"] if report["info"] else []
     lines += ["", "Regola: incassi degli ordini Shopify senza tag B2B/B2D, per circuito di pagamento, nel giorno "
-                  "dell'incasso; i rimborsi sono in negativo. Flatpay: vendite completate del report del portale.", "", "Messaggio automatico della piattaforma Recupero crediti."]
+                  "dell'incasso; i rimborsi sono in negativo. Flatpay: vendite completate del report del portale. SumUp: pagamenti riusciti e mai rimborsati.", "", "Messaggio automatico della piattaforma Recupero crediti."]
     subject = f"Corrispettivi {report['label']}" + ("" if report["complete"] else " (INCOMPLETO)")
     return {"subject": subject, "text": "\n".join(lines)}
 

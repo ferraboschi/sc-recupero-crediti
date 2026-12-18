@@ -163,7 +163,7 @@ export default function Corrispettivi() {
                   Prospetto incompleto: {report.missing.length} colonne non compilate dalla piattaforma
                 </p>
                 <ul className="mt-2 space-y-1">
-                  {report.columns.filter((c) => c.status !== 'ok').map((c) => (
+                  {report.columns.filter((c) => c.status !== 'ok' && c.status !== 'manual').map((c) => (
                     <li key={c.key} className="text-xs text-txt-secondary">
                       <span className="font-semibold">{c.label}</span>: {c.detail}
                     </li>
@@ -179,7 +179,7 @@ export default function Corrispettivi() {
               <span className="text-xs text-txt-muted">letto il {report.generated_at}</span>
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[1080px] text-xs">
+              <table className="w-full min-w-[1280px] text-xs">
                 <thead className="bg-dark-surface border-b border-dark-border">
                   <tr>
                     <th className="px-3 py-2 text-left font-semibold text-txt-label">Giorno</th>
@@ -187,7 +187,8 @@ export default function Corrispettivi() {
                       <th
                         key={c.key}
                         title={c.detail}
-                        className={`px-3 py-2 text-right font-semibold ${c.status === 'ok' ? 'text-txt-label' : 'text-txt-muted'}`}
+                        title={c.status === 'ok' ? undefined : c.detail}
+                        className={`whitespace-nowrap px-3 py-2 text-right font-semibold ${c.status === 'ok' ? 'text-txt-label' : 'text-txt-muted'}`}
                       >
                         {c.label}{c.status === 'ok' ? '' : ' —'}
                       </th>
