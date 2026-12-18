@@ -45,6 +45,10 @@ class Config:
     # accesso Flatpay vede anche un'altra azienda) viene rifiutato.
     FLATPAY_TERMINALS = ([t.strip() for t in os.getenv("FLATPAY_TERMINALS", "").split(",") if t.strip()]
                          or ["1854407205", "1854407206"])
+    # SumUp (corrispettivi): chiave API creata dall'esercente; il codice
+    # esercente è facoltativo, senza lo si chiede a SumUp con la chiave.
+    SUMUP_API_KEY = os.getenv("SUMUP_API_KEY", "").strip()
+    SUMUP_MERCHANT_CODE = os.getenv("SUMUP_MERCHANT_CODE", "").strip()
     CORRISPETTIVI_EMAIL_TO = os.getenv("CORRISPETTIVI_EMAIL_TO", "fatture@sakecompany.com")
     _corr_day = os.getenv("CORRISPETTIVI_EMAIL_DAY", "5").strip()
     # Tra 1 e 28: un valore sbagliato non deve né fermare l'avvio né far saltare i mesi corti.
