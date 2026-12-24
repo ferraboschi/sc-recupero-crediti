@@ -278,3 +278,27 @@ class TestCollegamentoStorico:
         assert todo.invoice_ids == ids[:3]
         assert link_pending_steps(s) == {"skipped": True}
         assert s.query(SyncState).filter_by(key="steps_invoice_link").count() == 1
+
+
+class TestPassoSuFattureNonLavorabili:
+    def test_assegno_in_mano_niente_contatto_sul_passo(self, test_client, test_db_session, cliente):
+        c, ids = cliente
+        _sollecita(test_client, c, ids[:1], next_step={"type": "sollecito", "date": _day(7)})
+        r = test_client.post(f"/api/positions/{ids[0]}/assegno", json={"expected_date": None, "note": "assegno"})
+        assert r.status_code == 200, r.text
+        step = _todos(test_db_session, c)[0]
+        r = test_client.put(f"/api/recovery/customers/{c.id}/actions/{step.id}/complete", params={"outcome": "contacted"})
+        assert r.status_code == 409, r.text
+        todos = _todos(test_db_session, c)
+        assert [t.id for t in todos] == [step.id] and todos[0].completed_at is None
+
+    def test_una_in_incasso_il_contatto_vale_solo_per_le_altre(self, test_client, test_db_session, cliente):
+        c, ids = cliente
+        _sollecita(test_client, c, ids[:2], next_step={"type": "sollecito", "date": _day(7)})
+        assert test_client.post(f"/api/positions/{ids[0]}/assegno", json={"expected_date": None, "note": "assegno"}).status_code == 200
+        step = _todos(test_db_session, c)[0]
+        r = test_client.put(f"/api/recovery/customers/{c.id}/actions/{step.id}/complete", params={"outcome": "contacted"})
+        assert r.status_code == 200, r.text
+        test_db_session.expire_all()
+        assert test_db_session.get(RecoveryAction, step.id).invoice_ids == [ids[1]]
+        assert all(ids[0] not in (t.invoice_ids or []) for t in _todos(test_db_session, c))

@@ -922,6 +922,19 @@ def complete_action(
         if action.completed_at:
             raise HTTPException(status_code=400, detail="Azione già completata")
 
+        # Passo su fatture precise che oggi non si possono sollecitare (assegno
+        # in mano, contestate): non si registra un contatto su di loro.
+        if action.action_type in CONTACT_TYPES and action.invoice_ids:
+            owner = session.query(Customer).filter(Customer.id == customer_id).first()
+            by_id = {inv.id: inv for inv in (owner.invoices if owner else [])}
+            open_ones = [by_id[i] for i in action.invoice_ids if i in by_id and not is_settled(by_id[i])]
+            if open_ones and not any(is_overdue_unpaid(inv) for inv in open_ones):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Le fatture di questo passo sono in incasso o contestate: "
+                           "non c'è nulla da sollecitare adesso. Sposta il passo o toglilo.",
+                )
+
         action.completed_at = datetime.utcnow()
         if outcome:
             action.outcome = outcome
@@ -955,9 +968,10 @@ def complete_action(
                         session.flush()
                     else:
                         # Passo pianificato su fatture precise: il contatto
-                        # vale per quelle, tolte le già saldate.
-                        settled = {inv.id for inv in customer.invoices if is_settled(inv)}
-                        action.invoice_ids = [i for i in action.invoice_ids if i not in settled]
+                        # vale per quelle, tolte le già saldate e quelle che
+                        # oggi non si sollecitano (in incasso, contestate).
+                        workable = {inv.id for inv in customer.invoices if is_overdue_unpaid(inv)}
+                        action.invoice_ids = [i for i in action.invoice_ids if i in workable]
                     set_action_invoices(session, action.id, action.invoice_ids)
                     session.flush()  # righe di join visibili anche senza autoflush
                     # n PER-FATTURA, esattamente come register_sollecito (le

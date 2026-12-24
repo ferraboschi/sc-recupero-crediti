@@ -99,7 +99,7 @@ export function proposeStep(invoices, channel, today) {
   }
 }
 
-const realDue = (inv) => (inv.due_date && (inv.due_date_source || 'real') === 'real' ? inv.due_date : null)
+const realDue = (inv) => (inv.due_date && inv.due_date_source === 'real' ? inv.due_date : null)
 const byDue = (a, b) => String(a.due_date || a.issue_date || '').localeCompare(String(b.due_date || b.issue_date || '')) || a.id - b.id
 
 // La fattura come la riconosce il cliente: il numero e, se c'è, il suo ordine.
