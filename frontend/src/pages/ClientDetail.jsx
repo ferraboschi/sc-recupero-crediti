@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import client from '../api/client'
 import AgentBadges from '../components/AgentBadges'
+import CustomerMoney from '../components/CustomerMoney'
 import { ReminderEmailHistory } from '../components/ReminderEmailPanel'
 import StageBadge, { CHANNEL_LABELS } from '../components/StageBadge'
 
@@ -1337,38 +1338,12 @@ export default function ClientDetail() {
           </div>
         </div>
 
-        {/* Summary stats */}
-        <div className="mt-6 grid grid-cols-2 md:grid-cols-5 gap-4">
-          <div className="bg-accent-red/5 border border-accent-red/20 rounded-lg p-3 text-center">
-            <p className="text-xs text-accent-red">Fatture Scadute</p>
-            <p className="text-xl font-bold text-accent-red">{overdueInvoices.length}</p>
-          </div>
-          <div className="bg-accent-amber/5 border border-accent-amber/20 rounded-lg p-3 text-center">
-            <p className="text-xs text-accent-amber">Totale Scaduto</p>
-            <p className="text-xl font-bold text-accent-amber">{formatCurrency(totalOverdue)}</p>
-          </div>
-          <div className="bg-accent-blue/5 border border-accent-blue/20 rounded-lg p-3 text-center">
-            <p className="text-xs text-accent-blue">Totale Dovuto</p>
-            <p className="text-xl font-bold text-accent-blue">{formatCurrency(data.invoices?.total_due || 0)}</p>
-            {(() => {
-              const notOverdue = allUnpaid.filter(inv => (inv.days_overdue || 0) <= 0 && inv.due_date)
-              if (notOverdue.length > 0) {
-                const nearest = notOverdue.sort((a, b) => a.due_date.localeCompare(b.due_date))[0]
-                return <p className="text-xs text-accent-teal mt-0.5">Scade {formatDate(nearest.due_date)}</p>
-              }
-              return null
-            })()}
-          </div>
-          <div className="bg-accent-green/5 border border-accent-green/20 rounded-lg p-3 text-center">
-            <p className="text-xs text-accent-green">Pagato</p>
-            <p className="text-xl font-bold text-accent-green">{formatCurrency(totalPaid)}</p>
-            <p className="text-xs text-accent-green/60 mt-0.5">{paidInvoices.length} fattur{paidInvoices.length === 1 ? 'a' : 'e'}</p>
-          </div>
-          <div className="bg-dark-surface border border-dark-border rounded-lg p-3 text-center">
-            <p className="text-xs text-txt-muted">Fatture Totali</p>
-            <p className="text-xl font-bold text-txt-primary">{data.invoices?.count || 0}</p>
-          </div>
-        </div>
+        {/* Da pagare + ultimi incassi (come sulla piattaforma Wagyu) */}
+        <CustomerMoney
+          overdue={overdueInvoices}
+          notDue={allUnpaid.filter(inv => !(inv.days_overdue > 0))}
+          receipts={data.receipts}
+        />
       </div>
 
       {/* VERIFICA ABBINAMENTI: audit del cliente aperto, AZIONABILE. Chiama
