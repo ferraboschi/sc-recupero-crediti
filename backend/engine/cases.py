@@ -436,19 +436,27 @@ def schedule_next_action(
     contacts_done: int,
     scheduled_date: Optional[date] = None,
     superseded_by: Optional[int] = None,
+    invoice_ids: Optional[list] = None,
 ) -> Optional[RecoveryAction]:
     """Pianifica la prossima azione dopo un contatto — UNICA fonte della
     progressione (+7 → second, +14 → lawyer, +30 → follow-up lawyer).
 
     Se la pratica ha già un todo legale pendente, non pianifica nulla:
     il passaggio all'avvocato resta l'unico next step.
+
+    `invoice_ids`: le fatture del contatto, così il promemoria sa su quali
+    riprendere. Il giorno e il tipo scelti dall'operatore passano invece da
+    engine/steps.plan_step.
     """
-    pending_lawyer = session.query(RecoveryAction).filter(
+    # Un passaggio legale pianificato su ALTRE fatture non riguarda queste.
+    cited = set(invoice_ids or [])
+    pending_lawyer = next((p for p in session.query(RecoveryAction).filter(
         RecoveryAction.case_id == case.id,
         RecoveryAction.action_type == "lawyer",
         RecoveryAction.completed_at.is_(None),
         RecoveryAction.cancelled.isnot(True),
-    ).first()
+    ).order_by(RecoveryAction.id.asc()).all()
+        if not cited or not p.invoice_ids or cited.intersection(p.invoice_ids)), None)
     if pending_lawyer:
         # Il todo legale vale solo se ALMENO una scaduta non consegnata ha
         # ricevuto 2 solleciti propri: se le fatture per cui era stato
@@ -489,6 +497,7 @@ def schedule_next_action(
         action_type=next_type,
         scheduled_date=next_date,
         notes=f"Auto-pianificata dopo il {contacts_done}° contatto",
+        invoice_ids=sorted(set(invoice_ids)) if invoice_ids else None,
     )
     session.add(next_action)
 
@@ -520,8 +529,9 @@ def update_case_lifecycle(session: Session, allow_close: bool = True) -> Dict[st
     }
     archived_ids = _archived_case_ids(session)
 
+    from backend.engine.steps import settle_steps
     for customer in customers:
-        stats["reminders_settled"] += settle_reminders(session, customer)
+        stats["reminders_settled"] += settle_reminders(session, customer) + settle_steps(session, customer)
         try:
             open_case = open_cases.get(customer.id)
             overdue = [inv for inv in customer.invoices if is_overdue_unpaid(inv)]
@@ -874,8 +884,10 @@ def refresh_customer_lifecycle(session: Session, customer: Customer) -> Optional
     Usato dagli endpoint che cambiano lo stato di UNA fattura (assegno in mano,
     insoluto) per non aspettare il prossimo sync. Ritorna la pratica aperta.
     """
+    from backend.engine.steps import settle_steps
     open_case = get_open_case(session, customer.id)
     settle_reminders(session, customer)
+    settle_steps(session, customer)
     if customer.excluded:
         if open_case:
             close_case(session, open_case, "excluded")

@@ -118,6 +118,14 @@ async def startup_event():
             logger.error(f"Status resplit error: {e}")
 
         try:
+            # Una-tantum: i promemoria già in agenda prendono le fatture
+            # dell'ultimo sollecito (prima non dicevano su quali).
+            from backend.engine.steps import link_pending_steps_if_needed
+            link_pending_steps_if_needed()
+        except Exception as e:
+            logger.error(f"Pending steps link error: {e}")
+
+        try:
             # Backfill una-tantum dello storico STIMATO dello scaduto
             # (stesso pattern: marker one-shot in sync_state, retry al
             # prossimo avvio). DOPO il case-backfill: il grafico evoluzione

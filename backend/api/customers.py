@@ -18,6 +18,7 @@ from backend.engine.action_invoices import per_invoice_sollecito_stats, per_invo
 from backend.engine.overdue import is_suspect_bounce
 from backend.engine.online_payments import links_enabled, paid_online
 from backend.engine.stages import build_stage_groups, STAGE_LABELS
+from backend.engine.steps import customer_steps
 
 from backend.engine.verify import verify_invoice_customer
 from backend.engine.normalizer import normalize_ragione_sociale, name_similarity_score
@@ -1022,6 +1023,9 @@ def get_customer_detail(
             "stage_groups": stage_info["groups"],
             "client_actions": stage_info["client_actions"],
             "pending_actions": stage_info["pending"],
+            # Passi in calendario, ognuno con le SUE fatture e con ciò che era
+            # stato fatto prima (engine/steps).
+            "steps": customer_steps(session, customer),
             # Intestazioni accettate (bonifica durevole): il tratto d'identità
             # che rende verdi le fatture con quella grafia, presenti e future.
             "accepted_names": [

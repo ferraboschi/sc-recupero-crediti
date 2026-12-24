@@ -1,9 +1,9 @@
 """Dashboard API endpoints."""
 
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from fastapi import APIRouter, Depends
-from sqlalchemy import func, extract
+from sqlalchemy import and_, func, extract, or_
 from sqlalchemy.orm import Session, joinedload
 
 from backend.database import (
@@ -19,6 +19,7 @@ from backend.engine.overdue import (
 )
 from backend.engine.cases import business_day_start
 from backend.engine.agents import agents_of, agents_from_tags
+from backend.engine.steps import STEP_TYPES, beside, describe_actions, italian_day, open_balances
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -225,6 +226,7 @@ def get_todos(session: Session = Depends(get_session)):
         todos = []
         seen_customer_ids = set()
         reminder_invoices = _reminder_invoices(session, pending_actions)
+        step_info = describe_actions(session, pending_actions)
 
         # Build action-based todos (NO extra queries — use pre-loaded stats)
         for action in pending_actions:
@@ -263,6 +265,8 @@ def get_todos(session: Session = Depends(get_session)):
                 # Promemoria pre-scadenza: l'oggetto è la fattura in scadenza
                 # (numero, importo, data), non lo scaduto del cliente.
                 "invoices": reminder_invoices.get(action.id, []),
+                # Passo per fattura: cosa fare, su quali, dopo cosa.
+                "step": step_info.get(action.id),
             })
 
         # Build idle-customer todos (need first contact)
@@ -321,6 +325,11 @@ def get_calendar(
     Get calendar data for recovery actions.
     Returns actions grouped by date for a given month.
     Also returns overdue counts (past actions not completed).
+
+    Ogni voce dice cosa fare (o cosa è stato fatto), su quali fatture, e cosa
+    c'è a margine: altre scadute e prossime scadenze. Il FATTO sta nel giorno in
+    cui è stato fatto, il da fare nel giorno pianificato. `due` = scadenze
+    delle fatture aperte, giorno per giorno.
     """
     try:
         today = date.today()
@@ -347,12 +356,19 @@ def get_calendar(
             .join(Customer)
             .options(joinedload(RecoveryAction.customer))
             .filter(
-                RecoveryAction.scheduled_date >= start,
-                RecoveryAction.scheduled_date <= end,
+                or_(
+                    and_(RecoveryAction.scheduled_date >= start, RecoveryAction.scheduled_date <= end),
+                    # un giorno di margine: completed_at è in UTC
+                    and_(
+                        RecoveryAction.completed_at >= datetime.combine(start - timedelta(days=1), datetime.min.time()),
+                        RecoveryAction.completed_at < datetime.combine(end + timedelta(days=2), datetime.min.time()),
+                        or_(RecoveryAction.scheduled_date.isnot(None), RecoveryAction.action_type.in_(STEP_TYPES)),
+                    ),
+                ),
                 RecoveryAction.cancelled.isnot(True),
                 Customer.excluded.is_(False),
             )
-            .order_by(RecoveryAction.scheduled_date.asc())
+            .order_by(RecoveryAction.scheduled_date.asc(), RecoveryAction.id.asc())
             .all()
         )
 
@@ -374,9 +390,13 @@ def get_calendar(
 
         # Group by date
         by_date = {}
-        reminder_invoices = _reminder_invoices(session, actions)
+        step_info = describe_actions(session, actions)
+        balances = open_balances(session, [a.customer_id for a in actions if a.completed_at is None])
         for a in actions:
-            d = a.scheduled_date.isoformat()
+            when = italian_day(a.completed_at) if a.completed_at else a.scheduled_date
+            if not start <= when <= end:
+                continue
+            d = when.isoformat()
             if d not in by_date:
                 by_date[d] = []
             stats = overdue_map.get(a.customer_id, {"count": 0, "total": 0})
@@ -393,8 +413,30 @@ def get_calendar(
                 "total_overdue": stats["total"],
                 "completed_at": a.completed_at.isoformat() if a.completed_at else None,
                 "outcome": a.outcome,
-                "invoices": reminder_invoices.get(a.id, []),
+                "channel": a.channel,
+                "scheduled_date": a.scheduled_date.isoformat() if a.scheduled_date else None,
+                **step_info[a.id],
+                **({} if a.completed_at else beside(balances.get(a.customer_id, []), a.invoice_ids or [])),
             })
+
+        # Fatture che scadono nel periodo mostrato (solo da oggi in avanti)
+        due = {}
+        for inv, cust in (
+            session.query(Invoice, Customer).join(Customer, Invoice.customer_id == Customer.id)
+            .filter(
+                Invoice.due_date >= max(start, today), Invoice.due_date <= end,
+                Invoice.status.notin_(("paid", "void", "disputed")), ~in_incasso_clause(),
+                Customer.excluded.isnot(True),
+            ).order_by(Invoice.due_date.asc(), Customer.ragione_sociale.asc()).all()
+        ):
+            day = due.setdefault(inv.due_date.isoformat(), {"count": 0, "total": 0.0, "customers": {}})
+            row = day["customers"].setdefault(cust.id, {
+                "customer_id": cust.id, "customer_name": cust.ragione_sociale, "count": 0, "total": 0.0})
+            for x in (day, row):
+                x["count"] += 1
+                x["total"] = round(x["total"] + float(inv.amount_due or 0), 2)
+        for day in due.values():
+            day["customers"] = list(day["customers"].values())
 
         # Count overdue actions (scheduled before today, not completed)
         overdue_count = (
@@ -416,6 +458,7 @@ def get_calendar(
             "end": end.isoformat(),
             "overdue_count": overdue_count,
             "days": by_date,
+            "due": due,
         }
 
     except Exception as e:
