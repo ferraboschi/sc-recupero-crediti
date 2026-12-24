@@ -719,6 +719,17 @@ def merge_customers_endpoint(
         raise
 
 
+def _receipts_block(invoices):
+    """Ultimi incassi per la scheda. Un errore qui non deve far cadere la
+    pagina del cliente: si registra e il riquadro dice che non è disponibile."""
+    try:
+        from backend.engine.receipts import customer_receipts
+        return customer_receipts(invoices)
+    except Exception as e:
+        logger.error(f"receipts non disponibili: {type(e).__name__}", exc_info=True)
+        return None
+
+
 @router.get("/{customer_id}")
 def get_customer_detail(
     customer_id: int,
@@ -996,6 +1007,8 @@ def get_customer_detail(
                     "voided_at": v.voided_at.isoformat() if v.voided_at else None,
                 } for v in voided],
             },
+            # Scheda cliente: ultimi incassi e regolarità (engine/receipts.py).
+            "receipts": _receipts_block(invoices),
             "pending_suggestions": pending_suggestions,
             "recovery_actions": action_list,
             "contact_action_count": contact_action_count,
