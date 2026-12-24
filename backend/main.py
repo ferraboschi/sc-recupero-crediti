@@ -44,7 +44,8 @@ async def _payment_host_only_pays(request, call_next):
     cliente e riceve gli avvisi di Revolut: niente API né ingresso della
     piattaforma a chi ne accorcia l'indirizzo."""
     host = (request.headers.get("host") or "").lower()
-    if host.startswith("paga.") and not request.url.path.startswith(("/p/", "/api/revolut/webhook")):
+    path = request.url.path
+    if host.startswith("paga.") and (".." in path or not path.startswith(("/p/", "/api/revolut/webhook"))):
         return PlainTextResponse("Pagina non trovata", status_code=404)
     return await call_next(request)
 

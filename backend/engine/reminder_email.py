@@ -73,7 +73,7 @@ from backend.config import config
 from backend.database import Customer, Invoice, InvoiceReminderEmail
 from backend.engine.agents import agents_of
 from backend.engine.format import fmt_date, fmt_eur, invoice_label, italian_today, safe_filename  # noqa: F401 (riesportati)
-from backend.engine.online_payments import email_link, example_link, in_progress_now
+from backend.engine.online_payments import email_link, example_link, in_progress_now, paid_online
 from backend.engine.verify import verify_invoice_customer
 
 logger = logging.getLogger(__name__)
@@ -130,6 +130,7 @@ SKIP_LABELS = {
     "avvocato": "Pratica dall'avvocato",
     "in_incasso": "In incasso (assegno o pagamento online)",
     "pagamento_in_corso": "Pagamento online in corso di conferma",
+    "riaperta_dopo_pagamento": "Riaperta su FatturaPro dopo un pagamento online: da verificare",
     "scadenza_stimata": "Scadenza stimata, non letta dallo scadenzario",
     "forse_pagata": "Forse già pagata (sparita da FatturaPro, in conferma)",
     "abbinamento_da_verificare": "Abbinamento fattura→cliente da verificare (audit)",
@@ -307,6 +308,10 @@ def skip_reason(invoice: Invoice, customer: Optional[Customer]) -> Optional[str]
         return "in_incasso"
     if online_payment_in_progress(invoice):
         return "pagamento_in_corso"
+    if getattr(invoice, "payment_pending", None) is None and paid_online(invoice):
+        # Pagata dal link e poi riaperta su FatturaPro: finché una persona
+        # non ha guardato, a chi ha pagato non si scrive.
+        return "riaperta_dopo_pagamento"
     # La scadenza "assumed" è emissione+30 inventata dall'app quando lo
     # scadenzario non la dà: non si può dire al cliente "scade domani".
     if (getattr(invoice, "due_date_source", None) or "assumed") != "real":

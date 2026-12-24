@@ -164,6 +164,34 @@ class TestAccount:
         page = client.get(_path(link)).text
         assert "Paga " not in page and "IBAN" in page
 
+    def test_a_passing_refusal_never_loses_sight_of_a_payment(self, client, s, connected, revolut):
+        """Un 403 isolato spegne «Paga» (prudenza) ma gli ordini aperti si
+        continuano a rileggere: chi paga intanto viene visto, e tutto si riaccende."""
+        c, invoices = _customer(s)
+        link = _link(client, c, invoices)
+        _press_pay(client, link)
+        revolut.forbidden = True
+        pay.run_job()
+        assert pay.ready(s) is False and "Paga " not in client.get(_path(link)).text
+        revolut.forbidden = False
+        revolut.pay()
+        assert pay.run_job()["completed"] == 1 and pay.ready(s) is True
+        s.refresh(invoices[0])
+        assert invoices[0].payment_pending == "revolut"
+
+    def test_disconnect_closes_the_open_pages_first(self, client, s, connected, revolut):
+        c, invoices = _customer(s)
+        _press_pay(client, _link(client, c, invoices))
+        revolut.last()["state"] = "processing"
+        r = client.post("/api/payments/disconnect")
+        assert r.status_code == 409 and "in corso" in r.json()["detail"] and pay.ready(s)
+        revolut.last()["state"] = "pending"
+        revolut.down = True
+        assert client.post("/api/payments/disconnect").status_code == 502 and pay.ready(s)
+        revolut.down = False
+        assert client.post("/api/payments/disconnect").json()["ready"] is False
+        assert revolut.last()["state"] == "cancelled" and s.query(PaymentOrder).one().state == "cancelled"
+
     def test_only_who_is_logged_in(self, test_client, s):
         from backend.api.auth import verify_token
         from backend.main import app
@@ -181,6 +209,7 @@ class TestAccount:
         assert signature_ok(SECRET, stamp, sign, body)
         assert not signature_ok("altro", stamp, sign, body) and not signature_ok(SECRET, stamp, sign, body + b" ")
         assert not signature_ok(SECRET, "", sign, body) and not signature_ok(SECRET, stamp, "", body)
+        assert not signature_ok(SECRET, stamp, "v1=è", body)
         old_body, old = fake.notice({"id": "x"}, age=3600)
         assert not signature_ok(SECRET, old["Revolut-Request-Timestamp"], old["Revolut-Signature"], old_body)
 
@@ -351,6 +380,7 @@ class TestPage:
         assert client.get(_path(link), headers=host).status_code == 200
         assert client.get("/", headers=host).status_code == 404 and client.get("/api/payments/status", headers=host).status_code == 404
         assert client.post("/api/auth/login", json={"username": "x", "password": "y"}, headers=host).status_code == 404
+        assert client.get("/p/../api/payments/status", headers=host).status_code == 404
         assert client.post("/api/revolut/webhook", content=b"{}", headers=host).status_code == 401, "gli avvisi passano, se firmati"
 
 
@@ -481,7 +511,7 @@ class TestPaid:
         assert listed["orders"][0]["registrations"][0]["invoice_number"] == _label(invoices[0])
         # non si sollecita più: il backend rifiuta
         r = client.post(f"/api/recovery/customers/{c.id}/solleciti", json={"invoice_ids": [invoices[0].id], "channel": "whatsapp_copy"})
-        assert r.status_code in (200, 400) and not (r.status_code == 200 and r.json().get("registered"))
+        assert r.status_code == 200 and r.json()["registered"] is False
 
     def test_when_the_sync_sees_it_closed_the_row_is_done_by_itself(self, client, s, connected, revolut):
         c, invoices = _customer(s, n=2)
@@ -707,6 +737,8 @@ class TestPaid:
             _flag_reopened_after_payment(s, i)
         s.commit()
         assert inv.bounced_note == pay.REOPEN_NOTE and pay.paid_online(inv) and is_suspect_bounce(inv)
+        from backend.engine.reminder_email import skip_reason
+        assert skip_reason(inv, c) == "riaperta_dopo_pagamento" and skip_reason(cheque, c) != "riaperta_dopo_pagamento"
         assert "assegno" in cheque.bounced_note and not pay.paid_online(cheque)
         assert [a.action for a in s.query(ActivityLog).filter(ActivityLog.action.in_(("online_riaperta", "assegno_sospetto_insoluto"))).order_by(ActivityLog.id)] == ["online_riaperta", "assegno_sospetto_insoluto"]
         assert client.post(f"/api/positions/{inv.id}/assegno/insoluto", json={}).status_code == 409
@@ -732,7 +764,7 @@ class TestPaid:
         link = _pay_all(client, revolut, a, mine)
         merge_customers(s, b, a)
         s.commit()
-        assert s.query(PaymentOrder).one().customer_id == b.id
+        assert s.query(PaymentOrder).one().customer_id == b.id and s.query(PaymentLink).one().customer_id == b.id
         assert client.get(_path(link)).status_code == 200
 
 

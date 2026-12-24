@@ -87,6 +87,14 @@ def ready(session) -> bool:
     return bool(acc and acc.api_key_enc and acc.status != NEEDS_KEY)
 
 
+def has_key(session) -> bool:
+    """C'è una chiave salvata, anche se Revolut l'ha appena rifiutata: per
+    RILEGGERE gli ordini già aperti basta questo. Un rifiuto passeggero non
+    deve mai far perdere di vista un pagamento in arrivo."""
+    acc = account(session)
+    return bool(acc and acc.api_key_enc)
+
+
 def links_enabled(session) -> bool:
     """Senza l'indirizzo dei link (PAYMENT_LINK_URL) restano spenti: il cliente
     non deve mai leggere l'indirizzo del server."""
@@ -253,6 +261,7 @@ def disconnect(session, by: str) -> None:
     acc = account(session)
     if acc is None:
         return
+    _close_open_orders(session)
     try:
         with client_for(session) as client:
             client.delete_webhook(acc.webhook_id)
@@ -264,12 +273,36 @@ def disconnect(session, by: str) -> None:
     session.commit()
 
 
+def _close_open_orders(session) -> None:
+    """Prima di dimenticare la chiave: nessuna pagina di Revolut deve restare
+    pagabile senza che qualcuno ascolti. Gli ordini aperti si annullano; se
+    uno è già partito dalla banca (o Revolut non risponde) non ci si scollega."""
+    orders = session.query(PaymentOrder).filter(PaymentOrder.state.in_(OPEN_STATES)).all()
+    if not orders or not has_key(session):
+        return
+    try:
+        with client_for(session) as client:
+            for order in orders:
+                refresh_order(session, order, client)
+                if order.state == "pending":
+                    _cancel(session, client, order)
+    except RevolutError as e:
+        session.rollback()
+        if e.kind == "chiave":
+            return               # con questa chiave Revolut non fa leggere né annullare nulla
+        raise PaymentProblem("Revolut non risponde: non posso chiudere i pagamenti aperti. Riprova fra poco.", 502)
+    if any(o.state in OPEN_STATES for o in orders):
+        raise PaymentProblem("C'è un pagamento in corso di conferma dalla banca: scollega quando è concluso.")
+
+
 def note_health(session, error: Optional[RevolutError] = None) -> None:
     acc = account(session)
     if acc is None:
         return
     if error is None:
         acc.last_ok_at, acc.message = datetime.utcnow(), None
+        if acc.api_key_enc and acc.status == NEEDS_KEY:
+            acc.status = CONNECTED       # il rifiuto era passeggero: Revolut ha appena risposto con questa chiave
     else:
         acc.message = str(error)
         if error.kind == "chiave":
@@ -325,10 +358,10 @@ def email_link(session, customer: Customer, invoices: List[Invoice], key: str) -
     il link si salva con la riserva delle fatture, e chi spedisce continua a
     vedere le sue righe com'erano quando le ha lette (è ciò che impedisce a
     due giri di mandare la stessa email)."""
-    if not emails_enabled(session):
-        return None
     try:
         with session.begin_nested():
+            if not emails_enabled(session):
+                return None
             link = link_for(session, customer, [i.id for i in invoices], "automatica", "piattaforma", origin=f"email:{key}")
         return link_url(link)
     except Exception as e:
@@ -463,7 +496,7 @@ def start_payment(session, link: PaymentLink) -> str:
         raise RevolutError("Revolut non ha dato la pagina di pagamento.", "richiesta")
     session.add(PaymentOrder(
         link_id=link.id, customer_id=link.customer_id, revolut_id=str(data["id"]), checkout_url=url,
-        amount_cents=total, state=str(data.get("state") or "pending"), checked_at=datetime.utcnow(),
+        amount_cents=total, state=str(data.get("state") or "pending").lower(), checked_at=datetime.utcnow(),
         invoices=[{"id": i.id, "number": i.invoice_number, "cents": cents(i.amount_due)} for i in due],
     ))
     note_health(session)
@@ -609,7 +642,7 @@ def poll(session, now: Optional[datetime] = None) -> Dict[str, int]:
     ogni giro, quelli più vecchi una volta l'ora."""
     now = now or datetime.utcnow()
     out = {"checked": 0, "completed": 0}
-    if not ready(session):
+    if not has_key(session):
         return out
     _late_fees(session, now)
     orders = [o for o in session.query(PaymentOrder).filter(PaymentOrder.state.in_(OPEN_STATES)).all()
@@ -627,6 +660,10 @@ def poll(session, now: Optional[datetime] = None) -> Dict[str, int]:
                 session.commit()
                 if e.kind == "chiave":
                     break
+                continue
+            except Exception as e:           # un ordine che non si lascia leggere non ferma gli altri
+                session.rollback()
+                logger.error("Ordine Revolut %s: errore imprevisto %s", order.id, type(e).__name__)
                 continue
             if order.state == "pending" and not _still_asked(session, order):
                 _cancel(session, client, order)      # saldata per altra via: la pagina aperta non deve incassare ancora

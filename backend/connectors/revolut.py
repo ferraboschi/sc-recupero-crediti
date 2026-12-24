@@ -124,7 +124,7 @@ def signature_ok(secret: str, timestamp: str, signatures: str, body: bytes, now:
     if age > SIGNATURE_MAX_AGE:
         return False
     expected = "v1=" + hmac.new(secret.encode(), b"v1." + timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
-    return any(hmac.compare_digest(expected, s.strip()) for s in (signatures or "").split(","))
+    return any(hmac.compare_digest(expected.encode(), s.strip().encode("utf-8", "replace")) for s in (signatures or "").split(","))
 
 
 def method_of(order: Dict[str, Any]) -> Optional[str]:

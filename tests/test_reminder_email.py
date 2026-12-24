@@ -3102,7 +3102,7 @@ class TestPaymentLine:
         first = [ln.code for ln in test_db_session.query(PaymentLink)]
         _, mailer = _real_round(test_db_session)
         assert [ln.code for ln in test_db_session.query(PaymentLink)] == first and len(first) == 1
-        assert not mailer.sent or f"/p/{first[0]}" in mailer.sent[0]["text"]
+        assert len(mailer.sent) == 1 and f"/p/{first[0]}" in mailer.sent[0]["text"]
 
     def test_the_link_asks_only_the_invoices_of_the_email(self, test_db_session):
         from backend.database import PaymentLink

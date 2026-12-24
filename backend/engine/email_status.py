@@ -77,6 +77,7 @@ REASON_SHORT = {
     "avvocato": "pratica dall'avvocato",
     "in_incasso": "in incasso",
     "pagamento_in_corso": "pagamento online in corso",
+    "riaperta_dopo_pagamento": "riaperta dopo un pagamento online",
     "scadenza_stimata": "scadenza stimata",
     "forse_pagata": "forse già pagata",
     "abbinamento_da_verificare": "abbinamento da verificare",
@@ -90,7 +91,7 @@ REASON_SHORT = {
 # stato della pratica. Ogni altro motivo (anche uno nuovo, non ancora in
 # elenco) è «da sistemare»: nel dubbio si segnala.
 PAUSE_REASONS = frozenset((
-    "cliente_unito", "cliente_escluso", "avvocato", "in_incasso", "pagamento_in_corso", "forse_pagata", "in_attesa", "promessa",
+    "cliente_unito", "cliente_escluso", "avvocato", "in_incasso", "pagamento_in_corso", "riaperta_dopo_pagamento", "forse_pagata", "in_attesa", "promessa",
 ))
 
 # Il giro del mattino parte all'ora in programma, ma può aspettare qualche

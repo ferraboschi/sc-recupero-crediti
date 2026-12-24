@@ -92,7 +92,10 @@ def connect(body: KeyBody, user: str = Depends(verify_token), session: Session =
 
 @router.post("/disconnect")
 def disconnect(user: str = Depends(verify_token), session: Session = Depends(get_session)):
-    pay.disconnect(session, user)
+    try:
+        pay.disconnect(session, user)
+    except pay.PaymentProblem as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
     return _status(session)
 
 

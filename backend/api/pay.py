@@ -15,6 +15,7 @@ import re
 import secrets
 from typing import List, Optional
 
+from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from sqlalchemy.orm import Session
@@ -208,7 +209,7 @@ def _refresh_open_orders(session: Session, link: PaymentLink) -> bool:
     True se un pagamento è appena stato confermato."""
     orders = session.query(PaymentOrder).filter(
         PaymentOrder.link_id == link.id, PaymentOrder.state.in_(pay.OPEN_STATES)).all()
-    if not orders or not pay.ready(session):
+    if not orders or not pay.has_key(session):
         return False
     try:
         with pay.client_for(session) as client:
@@ -349,17 +350,28 @@ def _on_order_event(revolut_id: str) -> None:
         session.close()
 
 
+def _webhook_secret() -> Optional[str]:
+    session = get_session_direct()
+    try:
+        acc = pay.account(session)
+        return secret_box.unseal(pay.SECRET_PURPOSE, acc.webhook_secret_enc) if acc else None
+    except Exception as e:
+        logger.error("Segreto degli avvisi Revolut non leggibile (%s)", type(e).__name__)
+        return None
+    finally:
+        session.close()
+
+
 @router.post("/api/revolut/webhook", include_in_schema=False)
 async def webhook(request: Request, background_tasks: BackgroundTasks):
     """Solo un campanello: firma valida → si rilegge l'ordine da Revolut."""
     body = await request.body()
-    session = get_session_direct()
-    try:
-        acc = pay.account(session)
-        secret = secret_box.unseal(pay.SECRET_PURPOSE, acc.webhook_secret_enc) if acc else None
-    finally:
-        session.close()
-    if not secret or len(body) > 20_000 or not signature_ok(
+    if len(body) > 20_000:
+        return Response(status_code=401)
+    # La lettura dal database non deve fermare il resto del server (la
+    # pagina è pubblica): va in un thread a parte.
+    secret = await run_in_threadpool(_webhook_secret)
+    if not secret or not signature_ok(
             secret, request.headers.get("revolut-request-timestamp", ""), request.headers.get("revolut-signature", ""), body):
         return Response(status_code=401)
     try:
