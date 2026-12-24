@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { useParams, useNavigate } from 'react-router-dom'
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import client from '../api/client'
 import AgentBadges from '../components/AgentBadges'
 import CustomerMoney from '../components/CustomerMoney'
 import OnlinePayments from '../components/OnlinePayments'
+import FollowUpWorkspace from '../components/FollowUpWorkspace'
 import { ReminderEmailHistory } from '../components/ReminderEmailPanel'
 import StageBadge, { CHANNEL_LABELS } from '../components/StageBadge'
 
@@ -28,6 +29,21 @@ const FP_FIX_LABELS = { renumber: 'Aggiorna il numero (stesso documento)', impor
 // Fattura su cui si può registrare un sollecito (stessa regola del backend,
 // is_overdue_unpaid): scaduta, non pagata, non contestata, non in incasso.
 const isSollecitabile = (i) => i.status !== 'paid' && i.status !== 'disputed' && (i.days_overdue || 0) > 0 && !i.in_incasso
+
+// All'apertura: le fatture chieste dal calendario, altrimenti quelle del
+// passo che scade oggi (o è in ritardo); senza un passo, nessuna.
+function startingSelection(data, asked) {
+  const ok = (data.invoices?.items || []).filter(i => isSollecitabile(i) && !i.suspect_bounce)
+  const ids = new Set(ok.map(i => i.id))
+  const keep = (list) => list.filter(id => ids.has(id))
+  const wanted = keep(asked.split(',').map(Number))
+  if (wanted.length) return wanted
+  const today = toISODateLocal(new Date())
+  const due = (data.steps || []).find(s => s.date <= today && keep(s.invoices.map(i => i.id)).length)
+  return due ? keep(due.invoices.map(i => i.id)) : []
+}
+
+const DETAILS_KEY = 'sc_scheda_dettagli'
 
 const STATUS_LABELS = {
   idle: 'Da Gestire',
@@ -196,6 +212,12 @@ function InvoiceNoteCell({ inv, onSave }) {
 export default function ClientDetail() {
   const { customerId } = useParams()
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
+  const askedInvoices = searchParams.get('fatture') || ''
+  const workRef = useRef(null)
+  const [downloading, setDownloading] = useState(null)
+  const [showDetails, setShowDetails] = useState(() => localStorage.getItem(DETAILS_KEY) === '1')
+  const toggleDetails = () => setShowDetails(v => { localStorage.setItem(DETAILS_KEY, v ? '0' : '1'); return !v })
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
@@ -209,7 +231,6 @@ export default function ClientDetail() {
   const [openVerify, setOpenVerify] = useState(() => new Set())
   // Registro per fattura: storia apribile per riga; canale appena copiato; form assegno nella barra
   const [openHistory, setOpenHistory] = useState(() => new Set())
-  const [copiedChannel, setCopiedChannel] = useState(null)
   const [assegnoBar, setAssegnoBar] = useState(null)
   // Fatture NON scadute: selezione propria, form del promemoria pre-scadenza
   const [selectedUpcoming, setSelectedUpcoming] = useState(new Set())
@@ -233,32 +254,7 @@ export default function ClientDetail() {
   const [pendingActionType, setPendingActionType] = useState(null)
   const [scheduledDate, setScheduledDate] = useState('')
   // Registrazione automatica del sollecito dopo Copia/WhatsApp
-  const [sollecitoToast, setSollecitoToast] = useState(null)
-  const [sollecitoError, setSollecitoError] = useState(null)
 
-  // LINK DI PAGAMENTO (Revolut): uno per ogni sollecito. Si prepara da solo
-  // quando si scelgono le fatture, così al click su Email / WhatsApp è già
-  // pronto; dopo la registrazione il prossimo è nuovo. Se non arriva entro
-  // 9 secondi il testo parte comunque, con il solo IBAN.
-  const [payLinkState, setPayLinkState] = useState(null)
-  const [linkRound, setLinkRound] = useState(0)
-  const linkKey = (data?.invoices?.items || [])
-    .filter(i => selectedInvoices.has(i.id) && isSollecitabile(i))
-    .map(i => i.id).sort((a, b) => a - b).join(',')
-  const wantsLink = !!data?.payment_links && !data?.excluded && linkKey !== ''
-  useEffect(() => {
-    if (!wantsLink) return undefined
-    let stale = false            // la risposta di una selezione precedente non conta
-    const arrive = (l) => !stale && setPayLinkState(old => (old?.key === linkKey && old.round === linkRound && old.url ? old : { ...l, key: linkKey, round: linkRound }))
-    const ask = setTimeout(() => {
-      client.post('/payments/links', { customer_id: Number(customerId), invoice_ids: linkKey.split(',').map(Number), channel: 'whatsapp' }, { timeout: 15000 })
-        .then(r => arrive({ url: r.data.url, code: r.data.code }), () => arrive({}))
-    }, 350)
-    const giveUp = setTimeout(() => arrive({}), 9000)
-    return () => { stale = true; clearTimeout(ask); clearTimeout(giveUp) }
-  }, [wantsLink, linkKey, customerId, linkRound])
-  const payLink = wantsLink && payLinkState?.key === linkKey && payLinkState.round === linkRound ? payLinkState : null
-  const linkPending = wantsLink && !payLink
   // Fatture in quarantena suggerite a questo cliente ("In attesa di conferma")
   const [suggestionActingId, setSuggestionActingId] = useState(null)
   const [suggestionError, setSuggestionError] = useState(null)
@@ -287,7 +283,7 @@ export default function ClientDetail() {
   // un'azione in riga (nota, sollecito) non deve smontare la pagina e
   // riportare in cima (layout shift vietato).
   const hasDataRef = useRef(false)
-  useEffect(() => { hasDataRef.current = false; setFpVerify(null); setFpFixSel(new Set()); setFpApplied(null) }, [customerId])
+  useEffect(() => { hasDataRef.current = false; setFpVerify(null); setFpFixSel(new Set()); setFpApplied(null) }, [customerId, askedInvoices])
   const fetchData = useCallback(async () => {
     try {
       if (!hasDataRef.current) setLoading(true)
@@ -298,15 +294,26 @@ export default function ClientDetail() {
         navigate(`/customers/${response.data.merged_into}`, { replace: true })
         return
       }
+      const firstLoad = !hasDataRef.current
       setData(response.data)
       hasDataRef.current = true
       setSelectedUpcoming(new Set())
       setReminderForm(null)
       const items = response.data.invoices?.items || []
-      const overdueIds = items
-        .filter(inv => inv.days_overdue > 0 && inv.status !== 'paid' && inv.status !== 'disputed' && !inv.in_incasso && !inv.suspect_bounce)
-        .map(inv => inv.id)
-      setSelectedInvoices(new Set(overdueIds))
+      const openIds = new Set(items.filter(inv => inv.status !== 'paid').map(inv => inv.id))
+      if (firstLoad) {
+        setSelectedInvoices(new Set(startingSelection(response.data, askedInvoices)))
+        // Arrivando dal calendario si va dritti al lavoro, non all'anagrafica.
+        if (askedInvoices) {
+          setTimeout(() => {
+            const panel = window.innerWidth < 1024 && workRef.current?.querySelector('[data-testid="step-panel"]')
+            ;(panel || workRef.current)?.scrollIntoView({ block: 'start' })
+          }, 60)
+        }
+      } else {
+        // Dopo un'azione la scelta resta quella dell'operatore, senza le pagate.
+        setSelectedInvoices(prev => new Set([...prev].filter(id => openIds.has(id))))
+      }
       // Semina le "verificate a mano" dal backend: senza, un hard-reload
       // farebbe ricomparire il ⚠ su fatture già controllate dall'operatore.
       setReviewedRows(new Set(items.filter(inv => inv.reviewed).map(inv => inv.id)))
@@ -316,7 +323,7 @@ export default function ClientDetail() {
     } finally {
       setLoading(false)
     }
-  }, [customerId, navigate])
+  }, [customerId, navigate, askedInvoices])
 
   const fetchNeighbors = useCallback(async () => {
     try {
@@ -686,6 +693,33 @@ export default function ClientDetail() {
     }
   }
 
+  const savePdf = async (kind, url, params, filename) => {
+    setDownloading(kind)
+    try {
+      const response = await client.get(url, { responseType: 'blob', params })
+      const href = window.URL.createObjectURL(new Blob([response.data]))
+      const link = document.createElement('a')
+      link.href = href
+      link.setAttribute('download', filename)
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      window.URL.revokeObjectURL(href)
+    } catch (err) {
+      console.error('Scaricamento non riuscito:', err)
+      alert('Scaricamento non riuscito: riprova.')
+    } finally {
+      setDownloading(null)
+    }
+  }
+  const fileName = (data?.ragione_sociale || 'cliente').replace(/[^\p{L}\p{N}]+/gu, '_').replace(/^_+|_+$/g, '')
+  // Una fattura = il suo PDF; più fatture = un file .zip con un PDF ciascuna.
+  const downloadInvoices = (invs) => (invs.length === 1
+    ? savePdf('fatture', `/recovery/invoices/${invs[0].id}/pdf`, null, `fattura_${invs[0].invoice_number.replace(/[^\p{L}\p{N}]+/gu, '_')}_${fileName}.pdf`)
+    : savePdf('fatture', `/recovery/customers/${customerId}/invoices-zip`, { invoice_ids: invs.map(i => i.id).join(',') }, `fatture_${fileName}.zip`))
+  const downloadSummary = (invs) =>
+    savePdf('riepilogo', `/recovery/customers/${customerId}/pdf-selected`, { invoice_ids: invs.map(i => i.id).join(',') }, `riepilogo_${fileName}.pdf`)
+
   const handleDownloadInvoicesZip = async () => {
     if (selectedInvoices.size === 0) return
     setPdfLoading(true)
@@ -780,7 +814,7 @@ export default function ClientDetail() {
   // copiano SOLO i dati tecnici delle fatture selezionate (numero, emissione,
   // scadenza, importo, totale, coordinate) — il testo lo scrive l'operatore.
   // Il click registra il CANALE sulle fatture (memoria di come si è sollecitato).
-  const buildInvoiceData = (invs, payUrl = null) => {
+  const buildInvoiceData = (invs) => {
     const selected = invs || []
     if (!data || selected.length === 0) return ''
     const eur = (v) => new Intl.NumberFormat('it-IT', { style: 'currency', currency: 'EUR' }).format(v || 0)
@@ -793,9 +827,7 @@ export default function ClientDetail() {
       return `Fattura ${inv.invoice_number}${orderRef} — emessa il ${dd(inv.issue_date)}${scad} — importo ${eur(inv.amount_due)}`
     })
     const total = selected.reduce((sum, inv) => sum + (inv.amount_due || 0), 0)
-    // Senza link il testo resta ESATTAMENTE quello di sempre.
-    if (!payUrl) return `${lines.join('\n')}\nTotale: ${eur(total)}\nIBAN: IT44N0200801671000105175151 — Intestatario: Sake Company srl`
-    return `${lines.join('\n')}\nTotale: ${eur(total)}\n\nPotete pagare online, con la vostra banca o con carta, qui:\n${payUrl}\n\nOppure con bonifico: IBAN IT44N0200801671000105175151, intestato a Sake Company srl`
+    return `${lines.join('\n')}\nTotale: ${eur(total)}\nIBAN: IT44N0200801671000105175151 — Intestatario: Sake Company srl`
   }
   const updateInvoiceNote = async (invoiceId, note) => {
     try {
@@ -890,38 +922,6 @@ export default function ClientDetail() {
     return new Date(exp) <= new Date()
   }
 
-  const registerSollecito = async (channel, explicitIds = null, linkCode = null) => {
-    // Cliente escluso: il copy resta possibile ma non è un sollecito — detto.
-    if (data?.excluded) {
-      setSollecitoToast({ registered: false, channel, message: 'Cliente escluso dal recupero crediti: nessun sollecito registrato.' })
-      return
-    }
-    // Si registra il sollecito SOLO per il gruppo del messaggio copiato
-    // (al retry si usano le fatture del messaggio USCITO, non la selezione attuale)
-    const invoiceIds = explicitIds || []
-    try {
-      const res = await client.post(`/recovery/customers/${customerId}/solleciti`, {
-        invoice_ids: invoiceIds,
-        channel,
-        // Il codice del link uscito nel testo: da qui in poi «mandato». Un
-        // server che non conosce ancora i link ignora il campo.
-        ...(linkCode ? { payment_link: linkCode } : {}),
-      })
-      setLinkRound(x => x + 1)
-      setSollecitoError(null)
-      setSollecitoToast({ ...res.data, channel })
-      if (res.data.registered) {
-        await fetchData()
-      }
-      setTimeout(() => setSollecitoToast(current => (current === res.data ? null : current)), 15000)
-    } catch (err) {
-      console.error('Errore registrazione sollecito:', err)
-      // Il messaggio è GIÀ partito: l'errore di registrazione non può
-      // essere silenzioso, altrimenti numerazione e tono si corrompono.
-      setSollecitoError({ channel, invoiceIds, linkCode, detail: err.response?.data?.detail })
-    }
-  }
-
   // ── Assegno in mano (decisioni owner): stato PER-FATTURA scritto solo qui.
   const registerAssegno = async (ids, expected, note) => {
     try {
@@ -978,17 +978,6 @@ export default function ClientDetail() {
       alert(err.response?.data?.detail || 'Errore nella consegna all\'avvocato')
     }
   }
-  const handleUndoSollecito = async (actionId) => {
-    try {
-      await client.delete(`/recovery/customers/${customerId}/solleciti/${actionId}`)
-      setSollecitoToast(null)
-      await fetchData()
-    } catch (err) {
-      console.error('Errore annullamento sollecito:', err)
-      alert(err.response?.data?.detail || 'Errore nell\'annullamento del sollecito')
-    }
-  }
-
   const copyText = async (text) => {
     try {
       await navigator.clipboard.writeText(text)
@@ -1007,41 +996,6 @@ export default function ClientDetail() {
       return ok
     }
   }
-  // Email / WhatsApp: copia i dati e registra il canale. Telefono: registra
-  // soltanto. Stesso giorno, stesse fatture → un solo sollecito, vince
-  // l'ultimo click (canale aggiornato dal backend).
-  const registerChannel = async (channel) => {
-    // Stesso ordine della tabella (come la vede l'operatore) e SOLO le
-    // fatture sollecitabili: il backend rifiuta le altre, e a quel punto i
-    // dati sarebbero già copiati.
-    const invs = visibleInvoices.filter(i => selectedInvoices.has(i.id) && isSollecitabile(i))
-    if (invs.length === 0) {
-      alert('Nessuna fattura sollecitabile nella selezione: servono fatture scadute, non pagate, non contestate e non in incasso.')
-      return
-    }
-    if (isTokenExpired()) {
-      alert('Sessione scaduta: effettua di nuovo il login prima di continuare (il sollecito non verrebbe registrato).')
-      window.location.reload()
-      return
-    }
-    let linkCode = null
-    if (channel !== 'phone') {
-      if (linkPending) return          // il link sta arrivando: i pulsanti aspettano (al massimo 9 secondi)
-      // Il link vale solo per le fatture per cui è stato chiesto.
-      const sameInvoices = invs.map(i => i.id).sort((a, b) => a - b).join(',') === linkKey
-      const payUrl = sameInvoices && payLink?.url ? payLink.url : null
-      linkCode = payUrl ? payLink.code : null
-      const ok = await copyText(buildInvoiceData(invs, payUrl))
-      if (!ok) {
-        alert('Copia negli appunti non riuscita: sollecito NON registrato. Riprova.')
-        return
-      }
-      setCopiedChannel(channel)
-      setTimeout(() => setCopiedChannel(null), 2000)
-    }
-    await registerSollecito(channel, invs.map(i => i.id), linkCode)
-  }
-
   // Stessa regola del backend (/positions/suggestions): fuzzy sotto 85,
   // oppure score bassissimo qualunque sia il metodo.
   const isLowConfidence = (sug) =>
@@ -1181,79 +1135,347 @@ export default function ClientDetail() {
     .filter(inv => selectedInvoices.has(inv.id))
     .reduce((sum, inv) => sum + inv.amount_due, 0)
 
-  return (
-    <div className="space-y-6">
-      {/* Banner errore registrazione sollecito: il messaggio è GIÀ partito,
-          la registrazione va ritentata o fatta a mano — mai persa in silenzio */}
-      {sollecitoError && (
-        <div className="fixed bottom-6 right-6 z-50 max-w-md bg-dark-card border-2 border-accent-red rounded-lg p-4 shadow-xl">
-          <p className="text-sm font-bold text-accent-red">Sollecito NON registrato</p>
-          <p className="text-xs text-txt-secondary mt-1">
-            Il messaggio è stato copiato/inviato ma la registrazione è fallita
-            {sollecitoError.detail ? `: ${sollecitoError.detail}` : ''}.
-            Senza registrazione, numerazione e tono del prossimo sollecito saranno sbagliati.
-          </p>
-          <div className="flex gap-2 mt-3">
-            <button
-              onClick={() => registerSollecito(sollecitoError.channel, sollecitoError.invoiceIds, sollecitoError.linkCode)}
-              className="px-3 py-1.5 bg-accent-red text-dark-bg rounded text-xs font-bold hover:brightness-110"
-            >
-              Riprova registrazione
-            </button>
-            <button
-              onClick={() => setSollecitoError(null)}
-              className="px-3 py-1.5 text-xs text-txt-muted hover:text-txt-primary"
-            >
-              Registro a mano
-            </button>
+
+  // Le operazioni meno frequenti sulla selezione, dentro il riquadro in alto.
+  const moreActions = selectedInvoices.size > 0 && (
+    <>
+      <div className="flex items-center gap-2 flex-wrap">
+                {selectedList.some(i => !i.in_incasso && !i.suspect_bounce) && (
+                  <button onClick={() => setAssegnoBar(assegnoBar ? null : { expected: '', note: '' })} className="px-3 py-2 bg-accent-teal/15 text-accent-teal rounded-lg text-sm font-medium hover:bg-accent-teal/25" title="Pagate con assegno da incassare (fatture selezionate)">
+                    {selectedList.some(i => i.bounced_at) ? 'Nuovo assegno' : 'Assegno'}
+                  </button>
+                )}
+                {selectedList.some(i => (i.in_incasso || i.suspect_bounce) && !i.paid_online) && (
+                  <button onClick={() => markInsolutoMany(selectedList.filter(i => (i.in_incasso || i.suspect_bounce) && !i.paid_online))} className="px-3 py-2 bg-accent-red/15 text-accent-red rounded-lg text-sm font-bold hover:bg-accent-red/25" title="L'assegno è tornato indietro: le fatture tornano scadute SUBITO">
+                    Insoluto
+                  </button>
+                )}
+                {selectedList.some(i => i.in_incasso && !i.paid_online) && (
+                  <button onClick={() => cancelAssegnoMany(selectedList.filter(i => i.in_incasso && !i.paid_online))} className="px-3 py-2 bg-dark-surface text-txt-muted rounded-lg text-sm hover:text-txt-primary" title="Annulla la registrazione dell'assegno (solo se fatta per errore)">
+                    Annulla assegno
+                  </button>
+                )}
+                {selectedList.some(i => i.suspect_bounce) && (
+                  <button onClick={() => cancelAssegnoMany(selectedList.filter(i => i.suspect_bounce))} className="px-3 py-2 bg-dark-surface text-txt-muted rounded-lg text-sm hover:text-txt-primary" title="La riapertura su FatturaPro non è un insoluto (es. nota di credito)">
+                    Non è insoluto
+                  </button>
+                )}
+                {selectedList.some(isSollecitabile) && <button onClick={() => handoverGroup(selectedList.filter(isSollecitabile).map(i => i.id), selectedList.filter(isSollecitabile))} className="px-3 py-2 bg-accent-red/15 text-accent-red rounded-lg text-sm font-medium hover:bg-accent-red/25" title="Consegna le fatture selezionate all'avvocato">
+                  Consegna subito all'avvocato
+                </button>}
+      </div>
+            {assegnoBar && (
+              <div className="mt-3 flex items-end gap-3 flex-wrap p-3 rounded-lg bg-dark-bg/60 border border-dark-border">
+                <div className="text-xs text-txt-secondary">
+                  Pagate con <strong className="text-txt-primary">assegno</strong> da incassare — {selectedList.filter(i => !i.in_incasso && !i.suspect_bounce).length === 1 ? '1 fattura selezionata' : `${selectedList.filter(i => !i.in_incasso && !i.suspect_bounce).length} fatture selezionate`}
+                </div>
+                <label className="text-xs text-txt-muted">Incasso previsto
+                  <input type="date" value={assegnoBar.expected} onChange={e => setAssegnoBar({ ...assegnoBar, expected: e.target.value })}
+                    className="ml-2 px-2 py-1 rounded bg-dark-bg border border-dark-border text-sm text-txt-primary" />
+                </label>
+                <label className="text-xs text-txt-muted flex-1 min-w-[16rem]">Nota
+                  <input type="text" value={assegnoBar.note} placeholder="es. assegno n. 123, verrà incassato il …"
+                    onChange={e => setAssegnoBar({ ...assegnoBar, note: e.target.value })}
+                    className="ml-2 w-full max-w-md px-2 py-1 rounded bg-dark-bg border border-dark-border text-sm text-txt-primary" />
+                </label>
+                <button onClick={async () => { await registerAssegno(selectedList.filter(i => !i.in_incasso && !i.suspect_bounce).map(i => i.id), assegnoBar.expected || null, assegnoBar.note || null); setAssegnoBar(null) }} className="sc-btn-primary text-xs">Registra assegno</button>
+                <button onClick={() => setAssegnoBar(null)} className="sc-btn-secondary text-xs">Chiudi</button>
+                <p className="w-full text-[11px] text-txt-muted">La fattura esce dai solleciti e va in «In incasso»; l'importo dovuto NON viene azzerato e FatturaPro non viene toccato.</p>
+              </div>
+            )}
+    </>
+  )
+
+  // Quarantena e pratica: stanno sotto l'elenco fatture.
+  const customerPanels = (
+    <>
+      {/* FATTURE IN QUARANTENA SUGGERITE A QUESTO CLIENTE: senza questa
+          sezione una fattura in attesa di conferma non compariva MAI sul
+          profilo (caso Belfiore 655/2026) e l'operatore concludeva che il
+          sistema non la conosceva. */}
+      {pendingSuggestions.length > 0 && (
+        <div className="sc-card overflow-hidden border-2 border-accent-amber/30">
+          <div className="sc-card-header bg-accent-amber/5">
+            <div>
+              <h2 className="text-base font-bold text-accent-amber">
+                In attesa di conferma ({pendingSuggestions.length})
+              </h2>
+              <p className="text-xs text-txt-muted mt-0.5">
+                Fatture abbinate a questo cliente in via provvisoria: NON contano nei totali finché non le confermi.
+              </p>
+            </div>
+          </div>
+
+          {suggestionError && (
+            <div className="mx-5 mt-4 p-3 rounded-lg text-sm bg-accent-red/10 text-accent-red border border-accent-red/20">
+              {suggestionError}
+            </div>
+          )}
+
+          <div className="divide-y divide-dark-border">
+            {pendingSuggestions.map(sug => (
+              <div key={sug.id} className="p-4 flex flex-wrap items-center gap-4">
+                <div className="w-44 shrink-0">
+                  <p className="text-sm font-medium text-txt-primary">{sug.invoice_number}</p>
+                  <p className="text-sm text-txt-secondary">{formatCurrency(sug.amount_due)}</p>
+                  <div className="flex items-center gap-1.5 mt-0.5">
+                    <span className="text-xs text-txt-muted">
+                      {sug.due_date ? `scad. ${formatDate(sug.due_date)}` : formatDate(sug.issue_date)}
+                    </span>
+                    <span className={`sc-badge ${
+                      sug.source_platform === 'fatturapro' ? 'bg-accent-purple/15 text-accent-purple' : 'bg-accent-teal/15 text-accent-teal'
+                    }`}>
+                      {sug.source_platform === 'fatturapro' ? 'FPro' : 'F24'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex-1 min-w-[180px]">
+                  <p className="text-xs font-semibold text-txt-label uppercase tracking-wider mb-1">Destinatario fattura</p>
+                  <p className="text-sm text-txt-primary">{sug.customer_name_raw || '-'}</p>
+                  <div className="flex items-center gap-2 mt-1 flex-wrap">
+                    <span className="sc-badge bg-[rgba(148,163,184,0.15)] text-txt-secondary">
+                      {sug.suggested_method} {formatScore(sug.suggested_score)}
+                    </span>
+                    {sug.verification && (
+                      <VerifyBadge
+                        v={sug.verification}
+                        open={openVerify.has(`sug-${sug.id}`)}
+                        onToggle={() => toggleVerify(`sug-${sug.id}`)}
+                      />
+                    )}
+                    {isLowConfidence(sug) && (
+                      <span className="sc-badge bg-[rgba(251,191,36,0.15)] text-accent-amber">bassa confidenza</span>
+                    )}
+                    {sug.status === 'paid' && (
+                      <span className="badge-paid sc-badge">Pagata</span>
+                    )}
+                    {sug.status !== 'paid' && (sug.days_overdue || 0) > 0 && (
+                      <span className="text-xs font-medium text-accent-red">+{sug.days_overdue}gg</span>
+                    )}
+                  </div>
+                  {sug.verification && openVerify.has(`sug-${sug.id}`) && (
+                    <div className="mt-2">
+                      <VerifyDetail v={sug.verification} />
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex gap-2 shrink-0">
+                  <button
+                    onClick={() => handleConfirmSuggestion(sug)}
+                    disabled={suggestionActingId === sug.id}
+                    className="px-4 py-2 rounded-lg text-sm font-medium bg-accent-green/15 hover:bg-accent-green/25 text-accent-green border border-accent-green/30 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    Conferma
+                  </button>
+                  <button
+                    onClick={() => handleRejectSuggestion(sug)}
+                    disabled={suggestionActingId === sug.id}
+                    className="px-4 py-2 rounded-lg text-sm font-medium bg-transparent hover:bg-accent-red/10 text-accent-red border border-accent-red/40 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    Rifiuta
+                  </button>
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}
 
-      {/* Toast conferma sollecito registrato (con Annulla) */}
-      {sollecitoToast && !sollecitoError && (
-        <div className="fixed bottom-6 right-6 z-50 max-w-md bg-dark-card border border-dark-border rounded-lg p-4 shadow-xl">
-          {sollecitoToast.registered ? (
-            <>
-              <p className="text-sm font-bold text-accent-green">
-                Sollecito n. {sollecitoToast.sollecito_n} registrato
-                {sollecitoToast.already_registered_today ? ' (già registrato oggi — fatture aggiornate)' : ''}
-              </p>
-              {sollecitoToast.next_action?.scheduled_date && (
-                <p className="text-xs text-txt-secondary mt-1">
-                  Prossima azione: {ACTION_LABELS[sollecitoToast.next_action.action_type] || sollecitoToast.next_action.action_type}{' '}
-                  il {formatDate(sollecitoToast.next_action.scheduled_date)}
-                  <span className="text-txt-muted"> (modificabile dalla timeline)</span>
-                </p>
-              )}
-              <div className="flex gap-2 mt-2">
-                {!sollecitoToast.already_registered_today && (
-                  <button
-                    onClick={() => handleUndoSollecito(sollecitoToast.action_id)}
-                    className="px-3 py-1 text-xs text-accent-amber hover:brightness-110 border border-accent-amber/40 rounded"
-                  >
-                    Annulla registrazione
-                  </button>
-                )}
-                <button
-                  onClick={() => setSollecitoToast(null)}
-                  className="px-3 py-1 text-xs text-txt-muted hover:text-txt-primary"
-                >
-                  Chiudi
-                </button>
-              </div>
-            </>
-          ) : (
-            <>
-              <p className="text-sm font-medium text-txt-primary">{sollecitoToast.channel === 'phone' ? 'Chiamata non registrata' : 'Dati copiati'}</p>
-              <p className="text-xs text-txt-muted mt-1">
-                {sollecitoToast.message || 'Nessuna fattura scaduta: promemoria di cortesia, sollecito non registrato.'}
-              </p>
-            </>
-          )}
+      {/* PRATICA: todo pendenti e azioni sul CLIENTE non legate a fatture.
+          Il registro (solleciti, canali, note) sta nelle righe delle fatture. */}
+      <div className="sc-card p-6">
+        <div className="flex items-center justify-between mb-4 gap-4 flex-wrap">
+          <h2 className="text-base font-bold text-txt-primary">Pratica</h2>
+          <span className="text-xs text-txt-muted">I solleciti si registrano dal riquadro a destra: scegli le fatture, poi cosa fai adesso e il passo successivo.</span>
         </div>
-      )}
 
+        {/* Lawyer suggestion banner */}
+        {shouldSuggestLawyer && data.recovery_status !== 'lawyer' && data.recovery_status !== 'archived' && (
+          <div className="mb-4 bg-accent-red/10 border-2 border-accent-red/30 rounded-lg p-4 flex items-center justify-between">
+            <div>
+              <p className="text-sm font-bold text-accent-red">Suggerimento: passare all'Avvocato</p>
+              <p className="text-xs text-accent-red/70 mt-1">
+                Sono state effettuate {contactActionCount} azioni di contatto senza esito. Si consiglia di procedere con l'avvocato.
+              </p>
+            </div>
+            <button
+              onClick={() => handleAction('lawyer')}
+              disabled={actionLoading}
+              className="px-5 py-2 bg-accent-red text-dark-bg rounded-lg text-sm font-bold hover:brightness-110 disabled:opacity-50 shrink-0"
+            >
+              Passa ad Avvocato
+            </button>
+          </div>
+        )}
+
+
+        {/* Prossime azioni pianificate (todo della pratica) */}
+        {(data.pending_actions || []).length > 0 && (
+          <div className="mb-4 border-l-2 border-dark-border pl-4 space-y-2">
+            {(data.pending_actions || []).map(p => (
+              <div key={p.id} className="flex items-center gap-2 flex-wrap text-sm">
+                <span className="font-medium text-txt-primary">{p.label}</span>
+                {editingDateActionId === p.id ? (
+                  <>
+                    <input type="date" value={editingDateValue} onChange={(e) => setEditingDateValue(e.target.value)} className="text-xs bg-dark-surface border border-dark-border rounded px-2 py-1 text-txt-primary" autoFocus />
+                    <button onClick={() => handleRescheduleAction(p.id, editingDateValue)} disabled={!editingDateValue} className="text-xs bg-accent-teal/20 text-accent-teal px-2 py-0.5 rounded hover:bg-accent-teal/30 disabled:opacity-40">Salva</button>
+                    <button onClick={() => { setEditingDateActionId(null); setEditingDateValue('') }} className="text-xs text-txt-muted hover:text-txt-primary">Annulla</button>
+                  </>
+                ) : (
+                  <span className="text-xs text-accent-teal cursor-pointer hover:underline" title="Clicca per modificare la data"
+                        onClick={() => { setEditingDateActionId(p.id); setEditingDateValue(p.scheduled_date?.split('T')[0] || '') }}>
+                    pianificata per {formatDate(p.scheduled_date)}
+                  </span>
+                )}
+                {p.action_type === 'reminder' ? (
+                  <button onClick={() => handleCompleteAction(p.id, 'contacted')} className="text-xs bg-accent-green/10 text-accent-green px-2 py-0.5 rounded border border-accent-green/20 hover:bg-accent-green/20" title="Cliente avvisato: chiude il promemoria">Fatto</button>
+                ) : completingAction === p.id ? (
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {Object.entries(OUTCOME_LABELS).map(([key, label]) => (
+                      <button key={key} onClick={() => handleCompleteAction(p.id, key)} className={`text-xs px-2 py-0.5 rounded border border-dark-border ${OUTCOME_COLORS[key] || 'bg-[rgba(148,163,184,0.15)] text-txt-muted'} hover:opacity-80`}>{label}</button>
+                    ))}
+                    <button onClick={() => setCompletingAction(null)} className="text-xs text-txt-muted ml-1">Annulla</button>
+                  </div>
+                ) : (
+                  <button onClick={() => setCompletingAction(p.id)} className="text-xs bg-accent-green/10 text-accent-green px-2 py-0.5 rounded border border-accent-green/20 hover:bg-accent-green/20">Completa</button>
+                )}
+                {p.notes && <span className="text-xs text-txt-muted">{p.notes}</span>}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Azioni sul CLIENTE già compiute (attese, archiviazioni, note, esiti
+            dei todo): senza elenco sarebbero dati invisibili. */}
+        {(data.client_actions || []).filter(a => !a.cancelled).length > 0 && (
+          <details className="mb-4 text-sm">
+            <summary className="cursor-pointer text-txt-secondary hover:text-txt-primary">
+              Azioni sul cliente ({(data.client_actions || []).filter(a => !a.cancelled).length})
+            </summary>
+            <div className="mt-2 border-l-2 border-dark-border pl-4 space-y-1 max-h-64 overflow-y-auto">
+              {[...(data.client_actions || [])].filter(a => !a.cancelled).reverse().map(a => (
+                <div key={a.id} className="flex items-center gap-2 flex-wrap text-xs">
+                  <span className="text-txt-muted w-20">{formatDate(a.completed_at || a.created_at)}</span>
+                  <span className="font-medium text-txt-primary">{a.label}</span>
+                  {a.outcome && <span className={`px-1.5 py-0.5 rounded ${OUTCOME_COLORS[a.outcome] || 'bg-[rgba(148,163,184,0.15)] text-txt-muted'}`}>{OUTCOME_LABELS[a.outcome] || a.outcome}</span>}
+                  {a.notes && <span className="text-txt-secondary">{a.notes}</span>}
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
+
+        {/* REGISTRA AZIONE */}
+        <div className="mb-4">
+          <div className="flex flex-wrap gap-3 items-center">
+            <button
+              onClick={() => handleAction('lawyer')}
+              disabled={actionLoading}
+              className="px-4 py-2 bg-accent-red text-dark-bg rounded-lg text-sm font-medium hover:brightness-110 disabled:opacity-50"
+            >
+              {actionLoading ? '...' : 'Avvocato'}
+            </button>
+            <button
+              onClick={() => handleAction('wait')}
+              disabled={actionLoading}
+              className="px-4 py-2 bg-accent-purple text-dark-bg rounded-lg text-sm font-medium hover:brightness-110 disabled:opacity-50"
+            >
+              {actionLoading ? '...' : 'Attendi'}
+            </button>
+            <button
+              onClick={() => handleAction('archive')}
+              disabled={actionLoading}
+              className="px-4 py-2 bg-slate-500 text-dark-bg rounded-lg text-sm font-medium hover:brightness-110 disabled:opacity-50"
+            >
+              {actionLoading ? '...' : 'Archivia'}
+            </button>
+            <button
+              onClick={() => setShowNoteInput(!showNoteInput)}
+              className="sc-btn-secondary"
+            >
+              + Nota
+            </button>
+          </div>
+        </div>
+
+        {/* Date picker modal for action scheduling */}
+        {showDatePicker && (
+          <div className="mb-4 sc-card p-4 border-2 border-accent-teal/30 bg-accent-teal/5">
+            <p className="text-sm font-bold text-txt-primary mb-3">
+              Quando vuoi ricontattare questo cliente?
+            </p>
+            <div className="flex flex-wrap items-end gap-3">
+              <div>
+                <label className="text-xs text-txt-label block mb-1">Data prossimo sollecito</label>
+                <input
+                  type="date"
+                  value={scheduledDate}
+                  onChange={(e) => setScheduledDate(e.target.value)}
+                  className="sc-input"
+                />
+              </div>
+              <div className="flex gap-2">
+                {[7, 14, 30].map(d => (
+                  <button
+                    key={d}
+                    onClick={() => {
+                      const dt = new Date()
+                      dt.setDate(dt.getDate() + d)
+                      setScheduledDate(toISODateLocal(dt))
+                    }}
+                    className="px-3 py-2 rounded-lg text-xs font-medium bg-dark-surface text-txt-secondary hover:bg-dark-border transition-colors"
+                  >
+                    +{d}gg
+                  </button>
+                ))}
+              </div>
+              <div className="flex-1" />
+              <button
+                onClick={() => handleAction(pendingActionType)}
+                disabled={!scheduledDate || actionLoading}
+                className="px-5 py-2 bg-accent-teal text-dark-bg rounded-lg text-sm font-bold hover:brightness-110 disabled:opacity-50"
+              >
+                {actionLoading ? '...' : 'Conferma'}
+              </button>
+              <button
+                onClick={() => { setShowDatePicker(false); setPendingActionType(null) }}
+                className="px-4 py-2 text-sm text-txt-muted hover:text-txt-primary"
+              >
+                Annulla
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Note input */}
+        {showNoteInput && (
+          <div className="mb-4 flex gap-2">
+            <input
+              type="text"
+              value={actionNotes}
+              onChange={(e) => setActionNotes(e.target.value)}
+              placeholder="Note sull'azione..."
+              className="sc-input flex-1"
+            />
+            <button
+              onClick={() => handleAction('note')}
+              disabled={!actionNotes || actionLoading}
+              className="sc-btn-secondary disabled:opacity-50"
+            >
+              Salva Nota
+            </button>
+          </div>
+        )}
+
+      </div>
+
+    </>
+  )
+
+  return (
+    <div className="space-y-6">
       {/* Navigation bar */}
       <div className="flex items-center justify-between">
         <button
@@ -1385,6 +1607,33 @@ export default function ClientDetail() {
 
       {/* PAGAMENTI ONLINE (link Revolut): compare solo se c'è qualcosa da dire */}
       <OnlinePayments customerId={customerId} refresh={data} onChange={fetchData} />
+
+      {/* Il lavoro di recupero: fatture scelte, azione di oggi, passo successivo. */}
+      {allUnpaid.length === 0 ? customerPanels : (
+        <div ref={workRef} className="scroll-mt-2">
+          <FollowUpWorkspace
+            key={customerId} customerId={customerId} data={data} selected={selectedInvoices} onSelect={setSelectedInvoices}
+            overdue={overdueInvoices} notDue={allUnpaid.filter(inv => !(inv.days_overdue > 0))} upcoming={upcomingInvoices}
+            copyText={copyText} isTokenExpired={isTokenExpired} onChanged={fetchData} onHandover={handoverGroup}
+            onCompleteStep={handleCompleteAction} onMoveStep={handleRescheduleAction}
+            onDownload={downloadInvoices} onSummary={downloadSummary} downloading={downloading} moreActions={moreActions}
+          >{customerPanels}</FollowUpWorkspace>
+        </div>
+      )}
+
+      {/* Il resto si apre a richiesta: qui sopra c'è ciò che serve per sollecitare. */}
+      <button type="button" onClick={toggleDetails} aria-expanded={showDetails} className="sc-card w-full px-5 py-4 flex items-center justify-between gap-4 text-left hover:border-accent-teal/60">
+        <span>
+          <span className="block text-base font-semibold text-txt-primary">Dettagli e controlli</span>
+          <span className="block text-sm text-txt-secondary">Verifica abbinamenti, tabella completa delle fatture, note per fattura, promemoria prima della scadenza, email automatiche, fatture pagate, allineamento con FatturaPro</span>
+        </span>
+        <span className="flex items-center gap-3 shrink-0">
+          {auditData?.problem_count > 0 && <span className="sc-badge bg-accent-amber/15 text-accent-amber">{auditData.problem_count} da sistemare</span>}
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 14 14" fill="none" stroke="#a9b8c8" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d={showDetails ? 'M2 9l5-5 5 5' : 'M2 5l5 5 5-5'} /></svg>
+        </span>
+      </button>
+      {showDetails && (
+        <>
 
       {/* VERIFICA ABBINAMENTI: audit del cliente aperto, AZIONABILE. Chiama
           /customers/{id}/audit (scoped alle sue fatture) e mette a portata di
@@ -1903,100 +2152,6 @@ export default function ClientDetail() {
         </div>
       )}
 
-      {/* FATTURE IN QUARANTENA SUGGERITE A QUESTO CLIENTE: senza questa
-          sezione una fattura in attesa di conferma non compariva MAI sul
-          profilo (caso Belfiore 655/2026) e l'operatore concludeva che il
-          sistema non la conosceva. */}
-      {pendingSuggestions.length > 0 && (
-        <div className="sc-card overflow-hidden border-2 border-accent-amber/30">
-          <div className="sc-card-header bg-accent-amber/5">
-            <div>
-              <h2 className="text-base font-bold text-accent-amber">
-                In attesa di conferma ({pendingSuggestions.length})
-              </h2>
-              <p className="text-xs text-txt-muted mt-0.5">
-                Fatture abbinate a questo cliente in via provvisoria: NON contano nei totali finché non le confermi.
-              </p>
-            </div>
-          </div>
-
-          {suggestionError && (
-            <div className="mx-5 mt-4 p-3 rounded-lg text-sm bg-accent-red/10 text-accent-red border border-accent-red/20">
-              {suggestionError}
-            </div>
-          )}
-
-          <div className="divide-y divide-dark-border">
-            {pendingSuggestions.map(sug => (
-              <div key={sug.id} className="p-4 flex flex-wrap items-center gap-4">
-                <div className="w-44 shrink-0">
-                  <p className="text-sm font-medium text-txt-primary">{sug.invoice_number}</p>
-                  <p className="text-sm text-txt-secondary">{formatCurrency(sug.amount_due)}</p>
-                  <div className="flex items-center gap-1.5 mt-0.5">
-                    <span className="text-xs text-txt-muted">
-                      {sug.due_date ? `scad. ${formatDate(sug.due_date)}` : formatDate(sug.issue_date)}
-                    </span>
-                    <span className={`sc-badge ${
-                      sug.source_platform === 'fatturapro' ? 'bg-accent-purple/15 text-accent-purple' : 'bg-accent-teal/15 text-accent-teal'
-                    }`}>
-                      {sug.source_platform === 'fatturapro' ? 'FPro' : 'F24'}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="flex-1 min-w-[180px]">
-                  <p className="text-xs font-semibold text-txt-label uppercase tracking-wider mb-1">Destinatario fattura</p>
-                  <p className="text-sm text-txt-primary">{sug.customer_name_raw || '-'}</p>
-                  <div className="flex items-center gap-2 mt-1 flex-wrap">
-                    <span className="sc-badge bg-[rgba(148,163,184,0.15)] text-txt-secondary">
-                      {sug.suggested_method} {formatScore(sug.suggested_score)}
-                    </span>
-                    {sug.verification && (
-                      <VerifyBadge
-                        v={sug.verification}
-                        open={openVerify.has(`sug-${sug.id}`)}
-                        onToggle={() => toggleVerify(`sug-${sug.id}`)}
-                      />
-                    )}
-                    {isLowConfidence(sug) && (
-                      <span className="sc-badge bg-[rgba(251,191,36,0.15)] text-accent-amber">bassa confidenza</span>
-                    )}
-                    {sug.status === 'paid' && (
-                      <span className="badge-paid sc-badge">Pagata</span>
-                    )}
-                    {sug.status !== 'paid' && (sug.days_overdue || 0) > 0 && (
-                      <span className="text-xs font-medium text-accent-red">+{sug.days_overdue}gg</span>
-                    )}
-                  </div>
-                  {sug.verification && openVerify.has(`sug-${sug.id}`) && (
-                    <div className="mt-2">
-                      <VerifyDetail v={sug.verification} />
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex gap-2 shrink-0">
-                  <button
-                    onClick={() => handleConfirmSuggestion(sug)}
-                    disabled={suggestionActingId === sug.id}
-                    className="px-4 py-2 rounded-lg text-sm font-medium bg-accent-green/15 hover:bg-accent-green/25 text-accent-green border border-accent-green/30 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                  >
-                    Conferma
-                  </button>
-                  <button
-                    onClick={() => handleRejectSuggestion(sug)}
-                    disabled={suggestionActingId === sug.id}
-                    className="px-4 py-2 rounded-lg text-sm font-medium bg-transparent hover:bg-accent-red/10 text-accent-red border border-accent-red/40 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                  >
-                    Rifiuta
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
       {/* SEZIONE 1: FATTURE */}
       <div className="sc-card overflow-hidden">
         <div className="sc-card-header">
@@ -2289,94 +2444,10 @@ export default function ClientDetail() {
           </table>
         </div>
 
-        {/* Action bar for selected invoices */}
         {selectedInvoices.size > 0 && (
-          <div className="px-6 py-4 bg-accent-green/5 border-t border-accent-green/20">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm font-medium text-accent-green">
-                  {selectedInvoices.size} fattur{selectedInvoices.size === 1 ? 'a' : 'e'} selezionat{selectedInvoices.size === 1 ? 'a' : 'e'} — {formatCurrency(selectedTotal)}
-                </p>
-              </div>
-              <div className="flex items-center gap-2 flex-wrap justify-end">
-                {/* Canale del sollecito: Email/WhatsApp copiano i DATI delle fatture
-                    selezionate e registrano il canale; Telefono registra soltanto. */}
-                <button onClick={() => registerChannel('email_copy')} disabled={!canSollecitare || linkPending} className={`sc-btn-secondary text-sm font-bold min-w-[6.5rem] disabled:opacity-50 ${copiedChannel === 'email_copy' ? 'border-accent-green text-accent-green' : ''}`} title={linkPending ? 'Un attimo: preparo il link di pagamento' : canSollecitare ? 'Copia i dati delle fatture selezionate (solo quelle sollecitabili) e registra il sollecito via Email' : 'Nessuna fattura sollecitabile nella selezione'}>
-                  {copiedChannel === 'email_copy' ? 'Copiato!' : 'Email'}
-                </button>
-                <button onClick={() => registerChannel('whatsapp_copy')} disabled={!canSollecitare || linkPending} className={`px-4 py-2 rounded-lg text-sm font-bold min-w-[7rem] disabled:opacity-50 ${copiedChannel === 'whatsapp_copy' ? 'bg-accent-green/30 text-accent-green' : 'bg-accent-green text-dark-bg hover:brightness-110'}`} title={linkPending ? 'Un attimo: preparo il link di pagamento' : canSollecitare ? 'Copia i dati delle fatture selezionate (solo quelle sollecitabili) e registra il sollecito via WhatsApp' : 'Nessuna fattura sollecitabile nella selezione'}>
-                  {copiedChannel === 'whatsapp_copy' ? 'Copiato!' : 'WhatsApp'}
-                </button>
-                <button onClick={() => registerChannel('phone')} disabled={!canSollecitare} className="sc-btn-secondary text-sm font-bold disabled:opacity-50" title={canSollecitare ? 'Registra un sollecito telefonico sulle fatture selezionate sollecitabili (non copia nulla)' : 'Nessuna fattura sollecitabile nella selezione'}>
-                  Telefono
-                </button>
-                <span className="w-px h-6 bg-dark-border mx-1" />
-                <button
-                  onClick={handleDownloadInvoicesZip}
-                  disabled={pdfLoading}
-                  className="sc-btn-primary text-sm font-bold disabled:opacity-50"
-                >
-                  {pdfLoading ? '...' : `Scarica ${selectedInvoices.size} Fattur${selectedInvoices.size === 1 ? 'a' : 'e'}`}
-                </button>
-                <button
-                  onClick={handleDownloadPromemoria}
-                  disabled={promemoria}
-                  className="px-4 py-2 bg-accent-amber text-dark-bg rounded-lg text-sm font-bold hover:brightness-110 disabled:opacity-50"
-                >
-                  {promemoria ? '...' : 'Scarica Promemoria'}
-                </button>
-                <span className="w-px h-6 bg-dark-border mx-1" />
-                {selectedList.some(i => !i.in_incasso && !i.suspect_bounce) && (
-                  <button onClick={() => setAssegnoBar(assegnoBar ? null : { expected: '', note: '' })} className="px-3 py-2 bg-accent-teal/15 text-accent-teal rounded-lg text-sm font-medium hover:bg-accent-teal/25" title="Pagate con assegno da incassare (fatture selezionate)">
-                    {selectedList.some(i => i.bounced_at) ? 'Nuovo assegno' : 'Assegno'}
-                  </button>
-                )}
-                {selectedList.some(i => (i.in_incasso || i.suspect_bounce) && !i.paid_online) && (
-                  <button onClick={() => markInsolutoMany(selectedList.filter(i => (i.in_incasso || i.suspect_bounce) && !i.paid_online))} className="px-3 py-2 bg-accent-red/15 text-accent-red rounded-lg text-sm font-bold hover:bg-accent-red/25" title="L'assegno è tornato indietro: le fatture tornano scadute SUBITO">
-                    Insoluto
-                  </button>
-                )}
-                {selectedList.some(i => i.in_incasso && !i.paid_online) && (
-                  <button onClick={() => cancelAssegnoMany(selectedList.filter(i => i.in_incasso && !i.paid_online))} className="px-3 py-2 bg-dark-surface text-txt-muted rounded-lg text-sm hover:text-txt-primary" title="Annulla la registrazione dell'assegno (solo se fatta per errore)">
-                    Annulla assegno
-                  </button>
-                )}
-                {selectedList.some(i => i.suspect_bounce) && (
-                  <button onClick={() => cancelAssegnoMany(selectedList.filter(i => i.suspect_bounce))} className="px-3 py-2 bg-dark-surface text-txt-muted rounded-lg text-sm hover:text-txt-primary" title="La riapertura su FatturaPro non è un insoluto (es. nota di credito)">
-                    Non è insoluto
-                  </button>
-                )}
-                <button onClick={() => handoverGroup(selectedList.map(i => i.id), selectedList)} className="px-3 py-2 bg-accent-red text-dark-bg rounded-lg text-sm font-bold hover:brightness-110" title="Consegna le fatture selezionate all'avvocato">
-                  Consegna all'avvocato
-                </button>
-              </div>
-            </div>
-            {wantsLink && (
-              <p className="mt-2 text-xs text-right min-h-[1rem]" data-testid="pay-link-status">
-                {linkPending ? <span className="text-txt-muted">Preparo il link di pagamento…</span>
-                  : payLink?.url ? <span className="text-accent-green">Link di pagamento pronto: entra nel testo di Email e WhatsApp.</span>
-                    : <span className="text-accent-amber">Il link di pagamento non è arrivato: nel testo c&rsquo;è solo l&rsquo;IBAN. <button type="button" onClick={() => setLinkRound(x => x + 1)} className="underline underline-offset-2">Riprova</button></span>}
-              </p>
-            )}
-            {assegnoBar && (
-              <div className="mt-3 flex items-end gap-3 flex-wrap p-3 rounded-lg bg-dark-bg/60 border border-dark-border">
-                <div className="text-xs text-txt-secondary">
-                  Pagate con <strong className="text-txt-primary">assegno</strong> da incassare — {selectedList.filter(i => !i.in_incasso && !i.suspect_bounce).length === 1 ? '1 fattura selezionata' : `${selectedList.filter(i => !i.in_incasso && !i.suspect_bounce).length} fatture selezionate`}
-                </div>
-                <label className="text-xs text-txt-muted">Incasso previsto
-                  <input type="date" value={assegnoBar.expected} onChange={e => setAssegnoBar({ ...assegnoBar, expected: e.target.value })}
-                    className="ml-2 px-2 py-1 rounded bg-dark-bg border border-dark-border text-sm text-txt-primary" />
-                </label>
-                <label className="text-xs text-txt-muted flex-1 min-w-[16rem]">Nota
-                  <input type="text" value={assegnoBar.note} placeholder="es. assegno n. 123, verrà incassato il …"
-                    onChange={e => setAssegnoBar({ ...assegnoBar, note: e.target.value })}
-                    className="ml-2 w-full max-w-md px-2 py-1 rounded bg-dark-bg border border-dark-border text-sm text-txt-primary" />
-                </label>
-                <button onClick={async () => { await registerAssegno(selectedList.filter(i => !i.in_incasso && !i.suspect_bounce).map(i => i.id), assegnoBar.expected || null, assegnoBar.note || null); setAssegnoBar(null) }} className="sc-btn-primary text-xs">Registra assegno</button>
-                <button onClick={() => setAssegnoBar(null)} className="sc-btn-secondary text-xs">Chiudi</button>
-                <p className="w-full text-[11px] text-txt-muted">La fattura esce dai solleciti e va in «In incasso»; l'importo dovuto NON viene azzerato e FatturaPro non viene toccato.</p>
-              </div>
-            )}
+          <div className="px-6 py-3 border-t border-dark-border bg-dark-surface flex items-center justify-between gap-4 flex-wrap">
+            <p className="text-sm text-txt-secondary">{selectedInvoices.size === 1 ? '1 fattura selezionata' : `${selectedInvoices.size} fatture selezionate`}, {formatCurrency(selectedTotal)}</p>
+            <button onClick={() => workRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' })} className="sc-btn-secondary text-sm">Scegli cosa fare ↑</button>
           </div>
         )}
       </div>
@@ -2632,193 +2703,8 @@ export default function ClientDetail() {
         )}
       </div>
 
-      {/* PRATICA: todo pendenti e azioni sul CLIENTE non legate a fatture.
-          Il registro (solleciti, canali, note) sta nelle righe delle fatture. */}
-      <div className="sc-card p-6">
-        <div className="flex items-center justify-between mb-4 gap-4 flex-wrap">
-          <h2 className="text-base font-bold text-txt-primary">Pratica</h2>
-          <span className="text-xs text-txt-muted">I solleciti si registrano dalla tabella sopra (seleziona le fatture → Email / WhatsApp / Telefono).</span>
-        </div>
-
-        {/* Lawyer suggestion banner */}
-        {shouldSuggestLawyer && data.recovery_status !== 'lawyer' && data.recovery_status !== 'archived' && (
-          <div className="mb-4 bg-accent-red/10 border-2 border-accent-red/30 rounded-lg p-4 flex items-center justify-between">
-            <div>
-              <p className="text-sm font-bold text-accent-red">Suggerimento: passare all'Avvocato</p>
-              <p className="text-xs text-accent-red/70 mt-1">
-                Sono state effettuate {contactActionCount} azioni di contatto senza esito. Si consiglia di procedere con l'avvocato.
-              </p>
-            </div>
-            <button
-              onClick={() => handleAction('lawyer')}
-              disabled={actionLoading}
-              className="px-5 py-2 bg-accent-red text-dark-bg rounded-lg text-sm font-bold hover:brightness-110 disabled:opacity-50 shrink-0"
-            >
-              Passa ad Avvocato
-            </button>
-          </div>
-        )}
-
-
-        {/* Prossime azioni pianificate (todo della pratica) */}
-        {(data.pending_actions || []).length > 0 && (
-          <div className="mb-4 border-l-2 border-dark-border pl-4 space-y-2">
-            {(data.pending_actions || []).map(p => (
-              <div key={p.id} className="flex items-center gap-2 flex-wrap text-sm">
-                <span className="font-medium text-txt-primary">{p.label}</span>
-                {editingDateActionId === p.id ? (
-                  <>
-                    <input type="date" value={editingDateValue} onChange={(e) => setEditingDateValue(e.target.value)} className="text-xs bg-dark-surface border border-dark-border rounded px-2 py-1 text-txt-primary" autoFocus />
-                    <button onClick={() => handleRescheduleAction(p.id, editingDateValue)} disabled={!editingDateValue} className="text-xs bg-accent-teal/20 text-accent-teal px-2 py-0.5 rounded hover:bg-accent-teal/30 disabled:opacity-40">Salva</button>
-                    <button onClick={() => { setEditingDateActionId(null); setEditingDateValue('') }} className="text-xs text-txt-muted hover:text-txt-primary">Annulla</button>
-                  </>
-                ) : (
-                  <span className="text-xs text-accent-teal cursor-pointer hover:underline" title="Clicca per modificare la data"
-                        onClick={() => { setEditingDateActionId(p.id); setEditingDateValue(p.scheduled_date?.split('T')[0] || '') }}>
-                    pianificata per {formatDate(p.scheduled_date)}
-                  </span>
-                )}
-                {p.action_type === 'reminder' ? (
-                  <button onClick={() => handleCompleteAction(p.id, 'contacted')} className="text-xs bg-accent-green/10 text-accent-green px-2 py-0.5 rounded border border-accent-green/20 hover:bg-accent-green/20" title="Cliente avvisato: chiude il promemoria">Fatto</button>
-                ) : completingAction === p.id ? (
-                  <div className="flex items-center gap-1 flex-wrap">
-                    {Object.entries(OUTCOME_LABELS).map(([key, label]) => (
-                      <button key={key} onClick={() => handleCompleteAction(p.id, key)} className={`text-xs px-2 py-0.5 rounded border border-dark-border ${OUTCOME_COLORS[key] || 'bg-[rgba(148,163,184,0.15)] text-txt-muted'} hover:opacity-80`}>{label}</button>
-                    ))}
-                    <button onClick={() => setCompletingAction(null)} className="text-xs text-txt-muted ml-1">Annulla</button>
-                  </div>
-                ) : (
-                  <button onClick={() => setCompletingAction(p.id)} className="text-xs bg-accent-green/10 text-accent-green px-2 py-0.5 rounded border border-accent-green/20 hover:bg-accent-green/20">Completa</button>
-                )}
-                {p.notes && <span className="text-xs text-txt-muted">{p.notes}</span>}
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* Azioni sul CLIENTE già compiute (attese, archiviazioni, note, esiti
-            dei todo): senza elenco sarebbero dati invisibili. */}
-        {(data.client_actions || []).filter(a => !a.cancelled).length > 0 && (
-          <details className="mb-4 text-sm">
-            <summary className="cursor-pointer text-txt-secondary hover:text-txt-primary">
-              Azioni sul cliente ({(data.client_actions || []).filter(a => !a.cancelled).length})
-            </summary>
-            <div className="mt-2 border-l-2 border-dark-border pl-4 space-y-1 max-h-64 overflow-y-auto">
-              {[...(data.client_actions || [])].filter(a => !a.cancelled).reverse().map(a => (
-                <div key={a.id} className="flex items-center gap-2 flex-wrap text-xs">
-                  <span className="text-txt-muted w-20">{formatDate(a.completed_at || a.created_at)}</span>
-                  <span className="font-medium text-txt-primary">{a.label}</span>
-                  {a.outcome && <span className={`px-1.5 py-0.5 rounded ${OUTCOME_COLORS[a.outcome] || 'bg-[rgba(148,163,184,0.15)] text-txt-muted'}`}>{OUTCOME_LABELS[a.outcome] || a.outcome}</span>}
-                  {a.notes && <span className="text-txt-secondary">{a.notes}</span>}
-                </div>
-              ))}
-            </div>
-          </details>
-        )}
-
-        {/* REGISTRA AZIONE */}
-        <div className="mb-4">
-          <div className="flex flex-wrap gap-3 items-center">
-            <button
-              onClick={() => handleAction('lawyer')}
-              disabled={actionLoading}
-              className="px-4 py-2 bg-accent-red text-dark-bg rounded-lg text-sm font-medium hover:brightness-110 disabled:opacity-50"
-            >
-              {actionLoading ? '...' : 'Avvocato'}
-            </button>
-            <button
-              onClick={() => handleAction('wait')}
-              disabled={actionLoading}
-              className="px-4 py-2 bg-accent-purple text-dark-bg rounded-lg text-sm font-medium hover:brightness-110 disabled:opacity-50"
-            >
-              {actionLoading ? '...' : 'Attendi'}
-            </button>
-            <button
-              onClick={() => handleAction('archive')}
-              disabled={actionLoading}
-              className="px-4 py-2 bg-slate-500 text-dark-bg rounded-lg text-sm font-medium hover:brightness-110 disabled:opacity-50"
-            >
-              {actionLoading ? '...' : 'Archivia'}
-            </button>
-            <button
-              onClick={() => setShowNoteInput(!showNoteInput)}
-              className="sc-btn-secondary"
-            >
-              + Nota
-            </button>
-          </div>
-        </div>
-
-        {/* Date picker modal for action scheduling */}
-        {showDatePicker && (
-          <div className="mb-4 sc-card p-4 border-2 border-accent-teal/30 bg-accent-teal/5">
-            <p className="text-sm font-bold text-txt-primary mb-3">
-              Quando vuoi ricontattare questo cliente?
-            </p>
-            <div className="flex flex-wrap items-end gap-3">
-              <div>
-                <label className="text-xs text-txt-label block mb-1">Data prossimo sollecito</label>
-                <input
-                  type="date"
-                  value={scheduledDate}
-                  onChange={(e) => setScheduledDate(e.target.value)}
-                  className="sc-input"
-                />
-              </div>
-              <div className="flex gap-2">
-                {[7, 14, 30].map(d => (
-                  <button
-                    key={d}
-                    onClick={() => {
-                      const dt = new Date()
-                      dt.setDate(dt.getDate() + d)
-                      setScheduledDate(toISODateLocal(dt))
-                    }}
-                    className="px-3 py-2 rounded-lg text-xs font-medium bg-dark-surface text-txt-secondary hover:bg-dark-border transition-colors"
-                  >
-                    +{d}gg
-                  </button>
-                ))}
-              </div>
-              <div className="flex-1" />
-              <button
-                onClick={() => handleAction(pendingActionType)}
-                disabled={!scheduledDate || actionLoading}
-                className="px-5 py-2 bg-accent-teal text-dark-bg rounded-lg text-sm font-bold hover:brightness-110 disabled:opacity-50"
-              >
-                {actionLoading ? '...' : 'Conferma'}
-              </button>
-              <button
-                onClick={() => { setShowDatePicker(false); setPendingActionType(null) }}
-                className="px-4 py-2 text-sm text-txt-muted hover:text-txt-primary"
-              >
-                Annulla
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Note input */}
-        {showNoteInput && (
-          <div className="mb-4 flex gap-2">
-            <input
-              type="text"
-              value={actionNotes}
-              onChange={(e) => setActionNotes(e.target.value)}
-              placeholder="Note sull'azione..."
-              className="sc-input flex-1"
-            />
-            <button
-              onClick={() => handleAction('note')}
-              disabled={!actionNotes || actionLoading}
-              className="sc-btn-secondary disabled:opacity-50"
-            >
-              Salva Nota
-            </button>
-          </div>
-        )}
-
-      </div>
+        </>
+      )}
 
       {/* SEZIONE 3: RIEPILOGO */}
       <div className="sc-card p-6">

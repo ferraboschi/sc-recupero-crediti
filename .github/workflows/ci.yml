@@ -51,5 +51,8 @@ jobs:
       - name: Build frontend
         run: cd frontend && npm run build
 
+      - name: Test messages and planning helpers
+        run: cd frontend && npm test
+
   # Deploy backend: automatico su Render (collegato al branch main via render.yaml)
   # Per deploy manuale su VPS con Docker, usare deploy/setup.sh
