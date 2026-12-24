@@ -760,11 +760,11 @@ def get_riconciliazione(session: Session = Depends(get_session)):
             },
             "in_incasso": {
                 **per_bucket["in_incasso"],
-                "label": "In incasso (assegni)",
+                "label": "In incasso (assegni e online)",
                 "descrizione": (
-                    "Pagate con assegno da incassare: il credito esiste ancora "
-                    "(FatturaPro le vede aperte) ma non si insegue. Un insoluto "
-                    "le riporta subito nel lavorabile."
+                    "Pagate con assegno da incassare o dal link di pagamento: il credito "
+                    "esiste ancora (FatturaPro le vede aperte) ma non si insegue. Un "
+                    "insoluto le riporta subito nel lavorabile."
                 ),
             },
             "lavorabile": {
@@ -896,17 +896,18 @@ def _recuperato(session: Session) -> dict:
             "fatture": assegni_fatture,
             "importo": round(assegni_importo, 2),
             "stimato": False,
-            "label": "In incasso da assegni",
+            "label": "In incasso (assegni e pagamenti online)",
             "nota": (
-                "Assegni ricevuti dopo il sollecito, in attesa di incasso: contano "
-                "dalla registrazione (decisione owner) ma NON sono cassa. Un "
+                "Assegni ricevuti dopo il sollecito, in attesa di incasso, e pagamenti "
+                "arrivati dal link ma non ancora chiusi su FatturaPro: contano dalla "
+                "registrazione (decisione owner) ma NON sono ancora «incassato». Un "
                 "insoluto li storna automaticamente."
             ),
         },
         "totale": {
             "fatture": certo_fatture + assegni_fatture,
             "importo": round(certo_importo + assegni_importo, 2),
-            "label": "Recuperato (incassato + in incasso da assegni)",
+            "label": "Recuperato (incassato + in incasso)",
         },
         "certo": {
             "fatture": certo_fatture,
@@ -1173,7 +1174,8 @@ def _assegni_summary(session: Session) -> dict:
         in_incasso = base.with_entities(func.count(Invoice.id), func.sum(Invoice.amount_due)).one()
         oltre = (
             base.filter(Invoice.payment_pending_expected.isnot(None),
-                        Invoice.payment_pending_expected < today)
+                        Invoice.payment_pending_expected < today,
+                        Invoice.payment_pending != "revolut")     # gli incassi online hanno il loro avviso
             .with_entities(func.count(Invoice.id)).scalar() or 0
         )
         ins_q = session.query(Invoice).filter(Invoice.bounced_at.isnot(None), Invoice.status != "paid")

@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 import pytz
 
 from backend.config import config
@@ -102,6 +103,17 @@ def run_hourly_job():
 
     logger.info(f"Hourly job completed: {results}")
     return results
+
+
+def run_online_payments_job():
+    """Ogni 5 minuti: ordini Revolut ancora aperti (rete di sicurezza se un
+    avviso si perde), righe «da registrare» chiuse dal sync, avviso interno."""
+    try:
+        from backend.engine.online_payments import run_job
+        return run_job()
+    except Exception as e:
+        logger.error(f"Online payments job failed: {type(e).__name__}", exc_info=True)
+        return {"error": type(e).__name__}
 
 
 def run_reminder_email_job():
@@ -285,6 +297,16 @@ def start_scheduler():
     except Exception as e:
         logger.error(f"Failed to schedule daily job: {e}", exc_info=True)
         raise
+
+    _scheduler.add_job(
+        run_online_payments_job,
+        trigger=IntervalTrigger(minutes=5, timezone=config.TIMEZONE),
+        id="online_payments_job",
+        name="Pagamenti online: ordini aperti e incassi da registrare",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
 
     # Schedule hourly light sync (allo scoccare di ogni ora): sync leggero
     # SENZA aggancio ordini. Tiene fatture/clienti/pratiche freschi ogni ora

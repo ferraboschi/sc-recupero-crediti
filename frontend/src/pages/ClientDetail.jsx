@@ -3,6 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom'
 import client from '../api/client'
 import AgentBadges from '../components/AgentBadges'
 import CustomerMoney from '../components/CustomerMoney'
+import OnlinePayments from '../components/OnlinePayments'
 import { ReminderEmailHistory } from '../components/ReminderEmailPanel'
 import StageBadge, { CHANNEL_LABELS } from '../components/StageBadge'
 
@@ -234,6 +235,30 @@ export default function ClientDetail() {
   // Registrazione automatica del sollecito dopo Copia/WhatsApp
   const [sollecitoToast, setSollecitoToast] = useState(null)
   const [sollecitoError, setSollecitoError] = useState(null)
+
+  // LINK DI PAGAMENTO (Revolut): uno per ogni sollecito. Si prepara da solo
+  // quando si scelgono le fatture, così al click su Email / WhatsApp è già
+  // pronto; dopo la registrazione il prossimo è nuovo. Se non arriva entro
+  // 9 secondi il testo parte comunque, con il solo IBAN.
+  const [payLinkState, setPayLinkState] = useState(null)
+  const [linkRound, setLinkRound] = useState(0)
+  const linkKey = (data?.invoices?.items || [])
+    .filter(i => selectedInvoices.has(i.id) && isSollecitabile(i))
+    .map(i => i.id).sort((a, b) => a - b).join(',')
+  const wantsLink = !!data?.payment_links && !data?.excluded && linkKey !== ''
+  useEffect(() => {
+    if (!wantsLink) return undefined
+    let stale = false            // la risposta di una selezione precedente non conta
+    const arrive = (l) => !stale && setPayLinkState(old => (old?.key === linkKey && old.round === linkRound && old.url ? old : { ...l, key: linkKey, round: linkRound }))
+    const ask = setTimeout(() => {
+      client.post('/payments/links', { customer_id: Number(customerId), invoice_ids: linkKey.split(',').map(Number), channel: 'whatsapp' }, { timeout: 15000 })
+        .then(r => arrive({ url: r.data.url, code: r.data.code }), () => arrive({}))
+    }, 350)
+    const giveUp = setTimeout(() => arrive({}), 9000)
+    return () => { stale = true; clearTimeout(ask); clearTimeout(giveUp) }
+  }, [wantsLink, linkKey, customerId, linkRound])
+  const payLink = wantsLink && payLinkState?.key === linkKey && payLinkState.round === linkRound ? payLinkState : null
+  const linkPending = wantsLink && !payLink
   // Fatture in quarantena suggerite a questo cliente ("In attesa di conferma")
   const [suggestionActingId, setSuggestionActingId] = useState(null)
   const [suggestionError, setSuggestionError] = useState(null)
@@ -755,7 +780,7 @@ export default function ClientDetail() {
   // copiano SOLO i dati tecnici delle fatture selezionate (numero, emissione,
   // scadenza, importo, totale, coordinate) — il testo lo scrive l'operatore.
   // Il click registra il CANALE sulle fatture (memoria di come si è sollecitato).
-  const buildInvoiceData = (invs) => {
+  const buildInvoiceData = (invs, payUrl = null) => {
     const selected = invs || []
     if (!data || selected.length === 0) return ''
     const eur = (v) => new Intl.NumberFormat('it-IT', { style: 'currency', currency: 'EUR' }).format(v || 0)
@@ -768,7 +793,9 @@ export default function ClientDetail() {
       return `Fattura ${inv.invoice_number}${orderRef} — emessa il ${dd(inv.issue_date)}${scad} — importo ${eur(inv.amount_due)}`
     })
     const total = selected.reduce((sum, inv) => sum + (inv.amount_due || 0), 0)
-    return `${lines.join('\n')}\nTotale: ${eur(total)}\nIBAN: IT44N0200801671000105175151 — Intestatario: Sake Company srl`
+    // Senza link il testo resta ESATTAMENTE quello di sempre.
+    if (!payUrl) return `${lines.join('\n')}\nTotale: ${eur(total)}\nIBAN: IT44N0200801671000105175151 — Intestatario: Sake Company srl`
+    return `${lines.join('\n')}\nTotale: ${eur(total)}\n\nPotete pagare online, con la vostra banca o con carta, qui:\n${payUrl}\n\nOppure con bonifico: IBAN IT44N0200801671000105175151, intestato a Sake Company srl`
   }
   const updateInvoiceNote = async (invoiceId, note) => {
     try {
@@ -863,7 +890,7 @@ export default function ClientDetail() {
     return new Date(exp) <= new Date()
   }
 
-  const registerSollecito = async (channel, explicitIds = null) => {
+  const registerSollecito = async (channel, explicitIds = null, linkCode = null) => {
     // Cliente escluso: il copy resta possibile ma non è un sollecito — detto.
     if (data?.excluded) {
       setSollecitoToast({ registered: false, channel, message: 'Cliente escluso dal recupero crediti: nessun sollecito registrato.' })
@@ -876,7 +903,11 @@ export default function ClientDetail() {
       const res = await client.post(`/recovery/customers/${customerId}/solleciti`, {
         invoice_ids: invoiceIds,
         channel,
+        // Il codice del link uscito nel testo: da qui in poi «mandato». Un
+        // server che non conosce ancora i link ignora il campo.
+        ...(linkCode ? { payment_link: linkCode } : {}),
       })
+      setLinkRound(x => x + 1)
       setSollecitoError(null)
       setSollecitoToast({ ...res.data, channel })
       if (res.data.registered) {
@@ -887,7 +918,7 @@ export default function ClientDetail() {
       console.error('Errore registrazione sollecito:', err)
       // Il messaggio è GIÀ partito: l'errore di registrazione non può
       // essere silenzioso, altrimenti numerazione e tono si corrompono.
-      setSollecitoError({ channel, invoiceIds, detail: err.response?.data?.detail })
+      setSollecitoError({ channel, invoiceIds, linkCode, detail: err.response?.data?.detail })
     }
   }
 
@@ -993,8 +1024,14 @@ export default function ClientDetail() {
       window.location.reload()
       return
     }
+    let linkCode = null
     if (channel !== 'phone') {
-      const ok = await copyText(buildInvoiceData(invs))
+      if (linkPending) return          // il link sta arrivando: i pulsanti aspettano (al massimo 9 secondi)
+      // Il link vale solo per le fatture per cui è stato chiesto.
+      const sameInvoices = invs.map(i => i.id).sort((a, b) => a - b).join(',') === linkKey
+      const payUrl = sameInvoices && payLink?.url ? payLink.url : null
+      linkCode = payUrl ? payLink.code : null
+      const ok = await copyText(buildInvoiceData(invs, payUrl))
       if (!ok) {
         alert('Copia negli appunti non riuscita: sollecito NON registrato. Riprova.')
         return
@@ -1002,7 +1039,7 @@ export default function ClientDetail() {
       setCopiedChannel(channel)
       setTimeout(() => setCopiedChannel(null), 2000)
     }
-    await registerSollecito(channel, invs.map(i => i.id))
+    await registerSollecito(channel, invs.map(i => i.id), linkCode)
   }
 
   // Stessa regola del backend (/positions/suggestions): fuzzy sotto 85,
@@ -1158,7 +1195,7 @@ export default function ClientDetail() {
           </p>
           <div className="flex gap-2 mt-3">
             <button
-              onClick={() => registerSollecito(sollecitoError.channel, sollecitoError.invoiceIds)}
+              onClick={() => registerSollecito(sollecitoError.channel, sollecitoError.invoiceIds, sollecitoError.linkCode)}
               className="px-3 py-1.5 bg-accent-red text-dark-bg rounded text-xs font-bold hover:brightness-110"
             >
               Riprova registrazione
@@ -1345,6 +1382,9 @@ export default function ClientDetail() {
           receipts={data.receipts}
         />
       </div>
+
+      {/* PAGAMENTI ONLINE (link Revolut): compare solo se c'è qualcosa da dire */}
+      <OnlinePayments customerId={customerId} refresh={data} onChange={fetchData} />
 
       {/* VERIFICA ABBINAMENTI: audit del cliente aperto, AZIONABILE. Chiama
           /customers/{id}/audit (scoped alle sue fatture) e mette a portata di
@@ -2159,16 +2199,18 @@ export default function ClientDetail() {
                           className="inline-block text-[10px] font-bold px-1.5 py-0.5 rounded bg-accent-amber/25 text-accent-amber"
                           title={inv.bounced_note || 'Pagata con assegno, poi riaperta su FatturaPro: verificare se l\'assegno è tornato insoluto'}
                         >
-                          ⚠ RIAPERTA DOPO ASSEGNO · verificare insoluto
+                          {inv.paid_online ? '⚠ RIAPERTA DOPO PAGAMENTO ONLINE · verificare su FatturaPro' : '⚠ RIAPERTA DOPO ASSEGNO · verificare insoluto'}
                         </span>
                       </div>
                     ) : inv.in_incasso ? (
                       <div className="mt-1">
                         <span
                           className={`inline-block text-[10px] px-1.5 py-0.5 rounded ${inv.pending_overdue ? 'bg-accent-amber/20 text-accent-amber' : 'bg-accent-teal/15 text-accent-teal'}`}
-                          title={`Assegno registrato il ${formatDate(inv.payment_pending_at)}${inv.payment_pending_note ? ' · ' + inv.payment_pending_note : ''}. Fuori dai solleciti finché non è incassato (FatturaPro la vede ancora aperta).`}
+                          title={inv.paid_online
+                            ? `Pagata online il ${formatDate(inv.payment_pending_at)}. Fuori dai solleciti: l'incasso va registrato su FatturaPro.`
+                            : `Assegno registrato il ${formatDate(inv.payment_pending_at)}${inv.payment_pending_note ? ' · ' + inv.payment_pending_note : ''}. Fuori dai solleciti finché non è incassato (FatturaPro la vede ancora aperta).`}
                         >
-                          In incasso · assegno{inv.payment_pending_expected ? ` · atteso ${formatDate(inv.payment_pending_expected)}` : ''}{inv.pending_overdue ? ' · OLTRE LA DATA' : ''}
+                          In incasso · {inv.paid_online ? 'pagata online' : 'assegno'}{inv.payment_pending_expected && !inv.paid_online ? ` · atteso ${formatDate(inv.payment_pending_expected)}` : ''}{inv.pending_overdue ? (inv.paid_online ? ' · DA REGISTRARE SU FATTURAPRO' : ' · OLTRE LA DATA') : ''}
                         </span>
                       </div>
                     ) : (inv.missing_streak || 0) >= 1 ? (
@@ -2259,10 +2301,10 @@ export default function ClientDetail() {
               <div className="flex items-center gap-2 flex-wrap justify-end">
                 {/* Canale del sollecito: Email/WhatsApp copiano i DATI delle fatture
                     selezionate e registrano il canale; Telefono registra soltanto. */}
-                <button onClick={() => registerChannel('email_copy')} disabled={!canSollecitare} className={`sc-btn-secondary text-sm font-bold min-w-[6.5rem] disabled:opacity-50 ${copiedChannel === 'email_copy' ? 'border-accent-green text-accent-green' : ''}`} title={canSollecitare ? 'Copia i dati delle fatture selezionate (solo quelle sollecitabili) e registra il sollecito via Email' : 'Nessuna fattura sollecitabile nella selezione'}>
+                <button onClick={() => registerChannel('email_copy')} disabled={!canSollecitare || linkPending} className={`sc-btn-secondary text-sm font-bold min-w-[6.5rem] disabled:opacity-50 ${copiedChannel === 'email_copy' ? 'border-accent-green text-accent-green' : ''}`} title={canSollecitare ? 'Copia i dati delle fatture selezionate (solo quelle sollecitabili) e registra il sollecito via Email' : 'Nessuna fattura sollecitabile nella selezione'}>
                   {copiedChannel === 'email_copy' ? 'Copiato!' : 'Email'}
                 </button>
-                <button onClick={() => registerChannel('whatsapp_copy')} disabled={!canSollecitare} className={`px-4 py-2 rounded-lg text-sm font-bold min-w-[7rem] disabled:opacity-50 ${copiedChannel === 'whatsapp_copy' ? 'bg-accent-green/30 text-accent-green' : 'bg-accent-green text-dark-bg hover:brightness-110'}`} title={canSollecitare ? 'Copia i dati delle fatture selezionate (solo quelle sollecitabili) e registra il sollecito via WhatsApp' : 'Nessuna fattura sollecitabile nella selezione'}>
+                <button onClick={() => registerChannel('whatsapp_copy')} disabled={!canSollecitare || linkPending} className={`px-4 py-2 rounded-lg text-sm font-bold min-w-[7rem] disabled:opacity-50 ${copiedChannel === 'whatsapp_copy' ? 'bg-accent-green/30 text-accent-green' : 'bg-accent-green text-dark-bg hover:brightness-110'}`} title={canSollecitare ? 'Copia i dati delle fatture selezionate (solo quelle sollecitabili) e registra il sollecito via WhatsApp' : 'Nessuna fattura sollecitabile nella selezione'}>
                   {copiedChannel === 'whatsapp_copy' ? 'Copiato!' : 'WhatsApp'}
                 </button>
                 <button onClick={() => registerChannel('phone')} disabled={!canSollecitare} className="sc-btn-secondary text-sm font-bold disabled:opacity-50" title={canSollecitare ? 'Registra un sollecito telefonico sulle fatture selezionate sollecitabili (non copia nulla)' : 'Nessuna fattura sollecitabile nella selezione'}>
@@ -2289,13 +2331,13 @@ export default function ClientDetail() {
                     {selectedList.some(i => i.bounced_at) ? 'Nuovo assegno' : 'Assegno'}
                   </button>
                 )}
-                {selectedList.some(i => i.in_incasso || i.suspect_bounce) && (
-                  <button onClick={() => markInsolutoMany(selectedList.filter(i => i.in_incasso || i.suspect_bounce))} className="px-3 py-2 bg-accent-red/15 text-accent-red rounded-lg text-sm font-bold hover:bg-accent-red/25" title="L'assegno è tornato indietro: le fatture tornano scadute SUBITO">
+                {selectedList.some(i => (i.in_incasso || i.suspect_bounce) && !i.paid_online) && (
+                  <button onClick={() => markInsolutoMany(selectedList.filter(i => (i.in_incasso || i.suspect_bounce) && !i.paid_online))} className="px-3 py-2 bg-accent-red/15 text-accent-red rounded-lg text-sm font-bold hover:bg-accent-red/25" title="L'assegno è tornato indietro: le fatture tornano scadute SUBITO">
                     Insoluto
                   </button>
                 )}
-                {selectedList.some(i => i.in_incasso) && (
-                  <button onClick={() => cancelAssegnoMany(selectedList.filter(i => i.in_incasso))} className="px-3 py-2 bg-dark-surface text-txt-muted rounded-lg text-sm hover:text-txt-primary" title="Annulla la registrazione dell'assegno (solo se fatta per errore)">
+                {selectedList.some(i => i.in_incasso && !i.paid_online) && (
+                  <button onClick={() => cancelAssegnoMany(selectedList.filter(i => i.in_incasso && !i.paid_online))} className="px-3 py-2 bg-dark-surface text-txt-muted rounded-lg text-sm hover:text-txt-primary" title="Annulla la registrazione dell'assegno (solo se fatta per errore)">
                     Annulla assegno
                   </button>
                 )}
@@ -2309,6 +2351,13 @@ export default function ClientDetail() {
                 </button>
               </div>
             </div>
+            {wantsLink && (
+              <p className="mt-2 text-xs text-right min-h-[1rem]" data-testid="pay-link-status">
+                {linkPending ? <span className="text-txt-muted">Preparo il link di pagamento…</span>
+                  : payLink?.url ? <span className="text-accent-green">Link di pagamento pronto: entra nel testo di Email e WhatsApp.</span>
+                    : <span className="text-accent-amber">Il link di pagamento non è arrivato: nel testo c&rsquo;è solo l&rsquo;IBAN. <button type="button" onClick={() => setLinkRound(x => x + 1)} className="underline underline-offset-2">Riprova</button></span>}
+              </p>
+            )}
             {assegnoBar && (
               <div className="mt-3 flex items-end gap-3 flex-wrap p-3 rounded-lg bg-dark-bg/60 border border-dark-border">
                 <div className="text-xs text-txt-secondary">
@@ -2325,7 +2374,7 @@ export default function ClientDetail() {
                 </label>
                 <button onClick={async () => { await registerAssegno(selectedList.filter(i => !i.in_incasso && !i.suspect_bounce).map(i => i.id), assegnoBar.expected || null, assegnoBar.note || null); setAssegnoBar(null) }} className="sc-btn-primary text-xs">Registra assegno</button>
                 <button onClick={() => setAssegnoBar(null)} className="sc-btn-secondary text-xs">Chiudi</button>
-                <p className="w-full text-[11px] text-txt-muted">La fattura esce dai solleciti e va in «In incasso (assegni)»; l'importo dovuto NON viene azzerato e FatturaPro non viene toccato.</p>
+                <p className="w-full text-[11px] text-txt-muted">La fattura esce dai solleciti e va in «In incasso»; l'importo dovuto NON viene azzerato e FatturaPro non viene toccato.</p>
               </div>
             )}
           </div>

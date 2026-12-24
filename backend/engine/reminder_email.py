@@ -72,7 +72,8 @@ from sqlalchemy.orm import Session
 from backend.config import config
 from backend.database import Customer, Invoice, InvoiceReminderEmail
 from backend.engine.agents import agents_of
-from backend.engine.format import fmt_date, fmt_eur, italian_today, safe_filename  # noqa: F401 (riesportati)
+from backend.engine.format import fmt_date, fmt_eur, invoice_label, italian_today, safe_filename  # noqa: F401 (riesportati)
+from backend.engine.online_payments import email_link, example_link, in_progress_now
 from backend.engine.verify import verify_invoice_customer
 
 logger = logging.getLogger(__name__)
@@ -127,7 +128,8 @@ SKIP_LABELS = {
     "cliente_unito": "Scheda unita a un'altra",
     "cliente_escluso": "Cliente escluso dal recupero",
     "avvocato": "Pratica dall'avvocato",
-    "in_incasso": "Assegno in incasso",
+    "in_incasso": "In incasso (assegno o pagamento online)",
+    "pagamento_in_corso": "Pagamento online in corso di conferma",
     "scadenza_stimata": "Scadenza stimata, non letta dallo scadenzario",
     "forse_pagata": "Forse già pagata (sparita da FatturaPro, in conferma)",
     "abbinamento_da_verificare": "Abbinamento fattura→cliente da verificare (audit)",
@@ -219,16 +221,6 @@ def due_label(due: date, today: Optional[date] = None) -> str:
     return f"domani, {text}" if due == today + timedelta(days=1) else text
 
 
-_NUMBER_SUFFIX_RE = re.compile(r"\s*-\s*(fattura|nota di credito|nota di debito)\s*$", re.IGNORECASE)
-
-
-def invoice_label(invoice_number) -> str:
-    """Numero come lo legge il cliente: FatturaPro accoda « - Fattura» al
-    numero («2026/00001804/SAK - Fattura»); nell'email e nella causale resta
-    solo «2026/00001804/SAK»."""
-    return _NUMBER_SUFFIX_RE.sub("", str(invoice_number or "")).strip() or str(invoice_number or "")
-
-
 def agent_emails(cfg=None) -> dict:
     """{'Maggioni': 'mail', ...} da REMINDER_AGENT_EMAILS ("Nome:mail;Nome:mail")."""
     raw = (getattr(cfg or config, "REMINDER_AGENT_EMAILS", "") or "").strip()
@@ -295,6 +287,13 @@ def candidate_invoices(session: Session, due_date: date) -> List[Invoice]:
     )
 
 
+def online_payment_in_progress(invoice: Invoice) -> bool:
+    """Pagamento partito dal link e non ancora confermato dalla banca."""
+    from sqlalchemy.orm import object_session
+    session = object_session(invoice) if isinstance(invoice, Invoice) else None
+    return session is not None and invoice.id in in_progress_now(session)
+
+
 def skip_reason(invoice: Invoice, customer: Optional[Customer]) -> Optional[str]:
     if customer is None:
         return "senza_cliente"
@@ -306,6 +305,8 @@ def skip_reason(invoice: Invoice, customer: Optional[Customer]) -> Optional[str]
         return "avvocato"
     if getattr(invoice, "payment_pending", None) and getattr(invoice, "bounced_at", None) is None:
         return "in_incasso"
+    if online_payment_in_progress(invoice):
+        return "pagamento_in_corso"
     # La scadenza "assumed" è emissione+30 inventata dall'app quando lo
     # scadenzario non la dà: non si può dire al cliente "scade domani".
     if (getattr(invoice, "due_date_source", None) or "assumed") != "real":
@@ -351,12 +352,27 @@ def overdue_invoices(session: Session, customer_id: int, exclude_id: Optional[in
     return [
         inv for inv in rows
         if not (getattr(inv, "payment_pending", None) and getattr(inv, "bounced_at", None) is None)
+        and not online_payment_in_progress(inv)
     ]
 
 
 # ── Composizione ──────────────────────────────────────────────────────
 
-def compose(customer: Customer, invoice: Invoice, overdue: List[Invoice], today: Optional[date] = None) -> dict:
+def payment_line(pay_url: str) -> str:
+    """La riga del link nelle email automatiche (la stessa in prima e seconda)."""
+    return f"Se preferisce, può pagare online, dalla Sua banca o con carta: {pay_url}"
+
+
+def to_html(paragraphs: List[str], pay_url: Optional[str] = None) -> str:
+    body = "".join("<p>" + html.escape(p).replace("\n", "<br>") + "</p>" for p in paragraphs)
+    if pay_url:
+        shown = html.escape(pay_url)
+        body = body.replace(shown, f'<a href="{shown}">{shown}</a>')
+    return body
+
+
+def compose(customer: Customer, invoice: Invoice, overdue: List[Invoice], today: Optional[date] = None,
+            pay_url: Optional[str] = None) -> dict:
     """Oggetto e testo (testo semplice + HTML). Decisione owner (10/11/2026):
     segnalazione corta e veloce ma con tutti i dettagli — fattura, importo,
     scadenza, allegati, eventuali scadute col totale, coordinate di pagamento,
@@ -392,6 +408,8 @@ def compose(customer: Customer, invoice: Invoice, overdue: List[Invoice], today:
         pagamento += f", IBAN {config.COMPANY_IBAN}"
     pagamento += f", causale \"Fattura {numero}\"."
     paragraphs.append(pagamento)
+    if pay_url:
+        paragraphs.append(payment_line(pay_url))
     paragraphs.append(
         "Se ha già provveduto al pagamento, ignori questo messaggio. "
         "Per chiarimenti può rispondere a questa email."
@@ -399,9 +417,7 @@ def compose(customer: Customer, invoice: Invoice, overdue: List[Invoice], today:
     paragraphs.append(f"{config.COMPANY_NAME} - Amministrazione")
 
     text = "\n\n".join(paragraphs)
-    html_body = "".join(
-        "<p>" + html.escape(p).replace("\n", "<br>") + "</p>" for p in paragraphs
-    )
+    html_body = to_html(paragraphs, pay_url)
     return {
         "subject": subject,
         "text": text,
@@ -430,7 +446,7 @@ def in_email_order(invoices) -> List[Invoice]:
 
 
 def compose_many(customer: Customer, invoices: List[Invoice], overdue: List[Invoice],
-                 today: Optional[date] = None) -> dict:
+                 today: Optional[date] = None, pay_url: Optional[str] = None) -> dict:
     """Oggetto e testo di UN promemoria per una o più fatture in scadenza
     dello stesso cliente (decisione owner 26/11/2026: una email per cliente;
     le scadenze a un giorno di distanza si uniscono). Con una sola fattura è
@@ -442,7 +458,7 @@ def compose_many(customer: Customer, invoices: List[Invoice], overdue: List[Invo
     if not invoices:
         raise ValueError("nessuna fattura da ricordare")
     if len(invoices) == 1:
-        msg = compose(customer, invoices[0], overdue, today)
+        msg = compose(customer, invoices[0], overdue, today, pay_url)
         msg.update({"invoice_count": 1, "invoices_total": round(float(invoices[0].amount_due or 0), 2)})
         return msg
     name = (customer.ragione_sociale or "").strip() or "Cliente"
@@ -491,6 +507,8 @@ def compose_many(customer: Customer, invoices: List[Invoice], overdue: List[Invo
     else:
         pagamento += ", indicando nella causale i numeri delle fatture."
     paragraphs.append(pagamento)
+    if pay_url:
+        paragraphs.append(payment_line(pay_url))
     paragraphs.append(
         "Se ha già provveduto al pagamento, ignori questo messaggio. "
         "Per chiarimenti può rispondere a questa email."
@@ -498,7 +516,7 @@ def compose_many(customer: Customer, invoices: List[Invoice], overdue: List[Invo
     paragraphs.append(f"{config.COMPANY_NAME} - Amministrazione")
 
     text = "\n\n".join(paragraphs)
-    html_body = "".join("<p>" + html.escape(p).replace("\n", "<br>") + "</p>" for p in paragraphs)
+    html_body = to_html(paragraphs, pay_url)
     return {
         "subject": subject,
         "text": text,
@@ -930,7 +948,7 @@ def _preview_customer(session: Session, customer_id: int, invoices: List[Invoice
     group_msg = None
     if plan.email:
         overdue = overdue_invoices(session, plan.customer.id, exclude_ids=[i.id for i in plan.email])
-        group_msg = compose_many(plan.customer, plan.email, overdue, today)
+        group_msg = compose_many(plan.customer, plan.email, overdue, today, example_link(session))
     out = []
     for inv in in_email_order(invoices):
         early = inv.due_date not in dates
@@ -994,7 +1012,7 @@ def _preview_customer(session: Session, customer_id: int, invoices: List[Invoice
             })
         elif not reason:
             overdue = overdue_invoices(session, customer.id, exclude_id=inv.id)
-            msg = compose(customer, inv, overdue, today)
+            msg = compose(customer, inv, overdue, today, example_link(session))
             entry.update({
                 "overdue_count": msg["overdue_count"],
                 "overdue_total": msg["overdue_total"],
@@ -1134,7 +1152,8 @@ def _process_group(session: Session, customer: Customer, invoices: List[Invoice]
         # la fattura di un altro.
         raise ValueError(f"fatture di un altro cliente nell'email: {', '.join(map(str, strangers))}")
     overdue = overdue_invoices(session, customer.id, exclude_ids=[inv.id for inv in invoices])
-    msg = compose_many(customer, invoices, overdue, today or italian_today())
+    pay_url = email_link(session, customer, invoices, idempotency_key) if mode == MODE_REALE else example_link(session)
+    msg = compose_many(customer, invoices, overdue, today or italian_today(), pay_url)
     real_to = normalize_email(customer.email)
     test_to = (getattr(cfg, "REMINDER_EMAIL_TEST_TO", "") or "").strip()
     to_email = test_to if mode == MODE_TEST else real_to
@@ -1652,7 +1671,7 @@ def send_test(session: Session, invoice_id: int, to_address: str, *, mailer=None
         raise ValueError("Resend non configurato (RESEND_API_KEY)")
     group = email_group_of(session, inv, cfg=cfg)
     overdue = overdue_invoices(session, customer.id, exclude_ids=[i.id for i in group])
-    msg = compose_many(customer, group, overdue, italian_today())
+    msg = compose_many(customer, group, overdue, italian_today(), example_link(session))
     attachments = build_group_attachments(customer, group, overdue)
     own = False
     if mailer is None:

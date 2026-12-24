@@ -37,6 +37,8 @@ from backend.database import (
     Customer,
     CustomerAcceptedName,
     Invoice,
+    PaymentLink,
+    PaymentOrder,
     RecoveryAction,
     RecoveryCase,
 )
@@ -176,6 +178,11 @@ def merge_customers(session: Session, survivor: Customer, dup: Customer) -> None
     session.query(Invoice).filter(Invoice.customer_id == dup.id).update(
         {Invoice.customer_id: survivor.id}, synchronize_session=False
     )
+    # Link e pagamenti online seguono le fatture.
+    for model in (PaymentLink, PaymentOrder):
+        session.query(model).filter(model.customer_id == dup.id).update(
+            {model.customer_id: survivor.id}, synchronize_session=False
+        )
     # 2. Suggerimenti in quarantena che puntano al dup → survivor.
     session.query(Invoice).filter(Invoice.suggested_customer_id == dup.id).update(
         {Invoice.suggested_customer_id: survivor.id}, synchronize_session=False

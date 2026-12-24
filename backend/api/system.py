@@ -78,13 +78,39 @@ def get_system_status():
                 alerts.append({
                     "level": "critical",
                     "component": "assegni",
-                    "message": f"{sospetti} fattur{'a' if sospetti == 1 else 'e'} pagat{'a' if sospetti == 1 else 'e'} con assegno e RIAPERT{'A' if sospetti == 1 else 'E'} su FatturaPro: verificare insoluto",
+                    "message": f"{sospetti} fattur{'a' if sospetti == 1 else 'e'} pagat{'a' if sospetti == 1 else 'e'} (assegno o online) e poi RIAPERT{'A' if sospetti == 1 else 'E'} su FatturaPro: verificare l'incasso",
                 })
-            oltre = session.query(func.count(Invoice.id)).filter(
+            late = session.query(Invoice.payment_pending).filter(
                 in_incasso_clause(), Invoice.status != "paid",
                 Invoice.payment_pending_expected.isnot(None),
                 Invoice.payment_pending_expected < datetime.utcnow().date(),
-            ).scalar() or 0
+            ).all()
+            # Gli incassi online non sono assegni: hanno il loro avviso.
+            oltre = sum(1 for (kind,) in late if kind != "revolut")
+            oltre_online = sum(1 for (kind,) in late if kind == "revolut")
+            if oltre_online:
+                alerts.append({
+                    "level": "warning",
+                    "component": "pagamenti online",
+                    "message": f"{oltre_online} fattur{'a pagata' if oltre_online == 1 else 'e pagate'} online da oltre una settimana "
+                               "ma ancora da chiudere: controlla l'incasso su FatturaPro",
+                })
+            from backend.engine.online_payments import summary as online_summary
+            online = online_summary(session)
+            if online["to_register"]:
+                alerts.append({
+                    "level": "warning",
+                    "component": "pagamenti online",
+                    "message": f"{online['to_register']} incass{'o' if online['to_register'] == 1 else 'i'} online da registrare su FatturaPro: "
+                               "vedi «Pagamenti online» nel cruscotto",
+                })
+            if online["to_check"]:
+                alerts.append({
+                    "level": "critical",
+                    "component": "pagamenti online",
+                    "message": f"{online['to_check']} incass{'o' if online['to_check'] == 1 else 'i'} online da verificare a mano: "
+                               "vedi «Pagamenti online» nel cruscotto",
+                })
             if oltre:
                 alerts.append({
                     "level": "warning",

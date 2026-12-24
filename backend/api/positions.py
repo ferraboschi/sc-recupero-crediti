@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session, contains_eager
 from backend.database import get_session, Invoice, Customer, ActivityLog
 from pydantic import BaseModel
 from backend.engine.overdue import is_overdue_unpaid, is_suspect_bounce
+from backend.engine.online_payments import paid_online
 from backend.engine.cases import get_open_case
 from backend.engine.agents import agents_of
 from typing import Optional
@@ -163,6 +164,7 @@ def list_positions(
                     "payment_pending": pos.payment_pending,
                     "in_incasso": bool(pos.payment_pending) and pos.bounced_at is None and pos.status != "paid",
                     "suspect_bounce": is_suspect_bounce(pos),
+                    "paid_online": paid_online(pos),
                     "bounced_at": pos.bounced_at.isoformat() if pos.bounced_at else None,
                     "payment_pending_expected": pos.payment_pending_expected.isoformat() if pos.payment_pending_expected else None,
                     "status": pos.status,
@@ -1314,6 +1316,8 @@ def register_assegno(
         raise HTTPException(status_code=409, detail="Solo per fatture scadute")
     if position.customer_id is None:
         raise HTTPException(status_code=409, detail="Abbina prima la fattura a un cliente")
+    if position.payment_pending == "revolut":
+        raise HTTPException(status_code=409, detail="Già pagata online: vedi «Pagamenti online» nella scheda del cliente")
     try:
         now = datetime.utcnow()
         was_bounced = position.bounced_at is not None
@@ -1376,6 +1380,8 @@ def register_insoluto(
     suspect = is_suspect_bounce(position)
     if (not position.payment_pending and not suspect) or position.bounced_at is not None:
         raise HTTPException(status_code=409, detail="Nessun assegno in attesa su questa fattura")
+    if paid_online(position):
+        raise HTTPException(status_code=409, detail="Pagata online, non con assegno: vedi «Pagamenti online» nella scheda del cliente")
     if position.status == "paid":
         raise HTTPException(status_code=409, detail="Fattura già pagata su FatturaPro")
     try:
@@ -1434,6 +1440,8 @@ def cancel_assegno(position_id: int, session: Session = Depends(get_session)):
     suspect = is_suspect_bounce(position)
     if not position.payment_pending and not suspect:
         raise HTTPException(status_code=409, detail="Nessun assegno registrato su questa fattura")
+    if position.payment_pending == "revolut":
+        raise HTTPException(status_code=409, detail="Pagata online: vedi «Pagamenti online» nella scheda del cliente")
     if position.bounced_at is not None:
         raise HTTPException(status_code=409, detail="Assegno insoluto: registra un nuovo assegno, non annullare")
     try:

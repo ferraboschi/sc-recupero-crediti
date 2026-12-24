@@ -14,12 +14,13 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from io import BytesIO
 
 from backend.config import config
 from backend.database import get_session, Customer, Invoice, RecoveryAction, ActivityLog
 from backend.engine.agents import agents_from_tags
+from backend.engine.online_payments import mark_shared as mark_link_shared
 from backend.engine.cases import (
     CONTACT_TYPES, business_day_start, contact_count, ensure_open_case,
     get_open_case, is_overdue_unpaid, schedule_next_action, close_case,
@@ -63,6 +64,8 @@ class NotesUpdate(BaseModel):
 class SollecitoCreate(BaseModel):
     invoice_ids: List[int] = []
     channel: str = "whatsapp_copy"  # whatsapp_copy / whatsapp_link
+    # Codice del link di pagamento che sta nel testo copiato, se c'è.
+    payment_link: Optional[str] = Field(None, max_length=40)
 
 
 def _serialize_action(a: RecoveryAction) -> dict:
@@ -249,6 +252,9 @@ def register_sollecito(
             else sorted(inv.id for inv in overdue)
         )
 
+        if body.payment_link:
+            mark_link_shared(session, body.payment_link, customer.id)
+
         case = ensure_open_case(session, customer)
         today = date.today()
         now = datetime.utcnow()
@@ -300,7 +306,7 @@ def register_sollecito(
                 ))
                 a.channel = body.channel
                 a.notes = _relabel_auto_note(a.notes, body.channel)
-            if changed:
+            if changed or body.payment_link:
                 session.commit()
             prev_all = per_invoice_sollecito_stats(session, existing.invoice_ids or [])
             n_existing = min((prev_all.get(i, {}).get("count", 1) for i in (existing.invoice_ids or [])), default=1) + inherited

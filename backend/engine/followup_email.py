@@ -81,7 +81,6 @@ le sue regole comuni (esclusioni, modalità, copie, lock) e si ripete, per
 un'email con più fatture, la sua sequenza di invio.
 """
 import hashlib
-import html
 import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -99,12 +98,13 @@ from backend.database import (
 from backend.engine import reminder_email as base
 from backend.engine.action_invoices import delivered_invoice_ids
 from backend.engine.format import fmt_date, fmt_eur, italian_today, safe_filename
+from backend.engine.online_payments import email_link, example_link
 from backend.engine.verify import verify_invoice_customer
 from backend.engine.reminder_email import (
     AUTO_RETRY_KINDS, ERROR_OTHER, ERROR_PDF, ERROR_PROVIDER, ERROR_VALIDATION, MODE_LABELS, MODE_PROVA, MODE_REALE, MODE_TEST, NOT_REMINDABLE_STATUSES,
     SKIP_LABELS, STATUS_FAILED, STATUS_PREPARED, STATUS_SENDING, STATUS_SENT, STATUS_SKIPPED, ModeMismatch,
     NotFound, ReminderBusy, carbon_copies, invoice_label, needs_processing, normalize_email,
-    overdue_invoices, resolve_mode, skip_reason,
+    overdue_invoices, payment_line, resolve_mode, skip_reason, to_html,
 )
 
 logger = logging.getLogger(__name__)
@@ -541,7 +541,7 @@ def _is_partial(invoice: Invoice) -> bool:
 
 
 def compose_followup(customer: Customer, invoices: List[Invoice], overdue: List[Invoice],
-                     today: Optional[date] = None) -> dict:
+                     today: Optional[date] = None, pay_url: Optional[str] = None) -> dict:
     """Oggetto e testo del secondo avviso per UNA email: diretto, corto, con
     tutti i dettagli — fattura (o elenco delle fatture) con importo, scadenza
     e giorni di ritardo, eventuali altre scadute col totale, coordinate di
@@ -619,6 +619,8 @@ def compose_followup(customer: Customer, invoices: List[Invoice], overdue: List[
     else:
         saldo += ", indicando nella causale i numeri delle fatture."
     paragraphs.append(saldo)
+    if pay_url:
+        paragraphs.append(payment_line(pay_url))
     paragraphs.append(
         "Se ha già effettuato il pagamento, Le chiediamo di inviarci la contabile "
         "rispondendo a questa email."
@@ -626,7 +628,7 @@ def compose_followup(customer: Customer, invoices: List[Invoice], overdue: List[
     paragraphs.append(f"{config.COMPANY_NAME} - Amministrazione")
 
     text = "\n\n".join(paragraphs)
-    html_body = "".join("<p>" + html.escape(p).replace("\n", "<br>") + "</p>" for p in paragraphs)
+    html_body = to_html(paragraphs, pay_url)
     return {
         "subject": subject,
         "text": text,
@@ -844,7 +846,7 @@ def _preview_customer(session: Session, customer_id: int, invoices: List[Invoice
     if plan.email:
         entry = _entry(plan, plan.email, today, cfg, eval_mode, plan.early_ids)
         overdue = other_overdue_invoices(session, customer.id, exclude_ids=[i.id for i in plan.email])
-        msg = compose_followup(customer, plan.email, overdue, today)
+        msg = compose_followup(customer, plan.email, overdue, today, example_link(session))
         # Se una delle fatture ha già una riga (prova, test, fallita che
         # si ritenta) l'anteprima dice perché riparte.
         redo = next((plan.existing[i.id] for i in plan.email if i.id in plan.existing), None)
@@ -1031,8 +1033,9 @@ def _process_group(session: Session, customer: Customer, invoices: List[Invoice]
         # Cintura: nessuna strada deve poter mettere nell'email di un cliente
         # la fattura di un altro.
         raise ValueError(f"fatture di un altro cliente nell'email: {', '.join(map(str, strangers))}")
+    pay_url = email_link(session, customer, invoices, idempotency_key) if mode == MODE_REALE else example_link(session)
     overdue = other_overdue_invoices(session, customer.id, exclude_ids=[i.id for i in invoices])
-    msg = compose_followup(customer, invoices, overdue, today)
+    msg = compose_followup(customer, invoices, overdue, today, pay_url)
     real_to = normalize_email(customer.email)
     test_to = (getattr(cfg, "REMINDER_EMAIL_TEST_TO", "") or "").strip()
     to_email = test_to if mode == MODE_TEST else real_to
@@ -1662,7 +1665,7 @@ def send_followup_test(session: Session, invoice_id: int, to_address: str, *, ma
         raise ValueError("Resend non configurato (RESEND_API_KEY)")
     invoices = email_group_of(session, inv, now_utc=now_utc, cfg=cfg)
     overdue = other_overdue_invoices(session, customer.id, exclude_ids=[i.id for i in invoices])
-    msg = compose_followup(customer, invoices, overdue, today)
+    msg = compose_followup(customer, invoices, overdue, today, example_link(session))
     attachments = build_followup_attachments(customer, invoices, overdue, today)
     own = False
     if mailer is None:

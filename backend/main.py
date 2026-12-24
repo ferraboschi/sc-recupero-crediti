@@ -5,12 +5,13 @@ from pathlib import Path
 from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from backend.database import init_db
 from backend.config import config
 from backend.scheduler import start_scheduler, stop_scheduler
 from backend.api import auth, dashboard, positions, customers, sync, recovery, system, avvocato, reminders, corrispettivi
+from backend.api import pay, payments
 from backend.api.auth import verify_token
 
 # Configure logging
@@ -35,6 +36,17 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def _payment_host_only_pays(request, call_next):
+    """L'indirizzo dei link di pagamento (paga.…) mostra solo la pagina del
+    cliente e riceve gli avvisi di Revolut: niente API né ingresso della
+    piattaforma a chi ne accorcia l'indirizzo."""
+    host = (request.headers.get("host") or "").lower()
+    if host.startswith("paga.") and not request.url.path.startswith(("/p/", "/api/revolut/webhook")):
+        return PlainTextResponse("Pagina non trovata", status_code=404)
+    return await call_next(request)
 
 
 # Ultra-lightweight health check for Render (must respond < 1s)
@@ -157,6 +169,9 @@ app.include_router(system.router, prefix="/api/system", tags=["system"], depende
 app.include_router(avvocato.router, prefix="/api/avvocato", tags=["avvocato"], dependencies=[Depends(verify_token)])
 app.include_router(reminders.router, prefix="/api/reminders", tags=["reminders"], dependencies=[Depends(verify_token)])
 app.include_router(corrispettivi.router, prefix="/api/corrispettivi", tags=["corrispettivi"], dependencies=[Depends(verify_token)])
+app.include_router(payments.router, prefix="/api/payments", tags=["payments"], dependencies=[Depends(verify_token)])
+# Pubblici: la pagina di pagamento del cliente e gli avvisi firmati di Revolut.
+app.include_router(pay.router)
 
 
 # Mount static files for frontend (if they exist)

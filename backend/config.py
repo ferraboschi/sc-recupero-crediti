@@ -69,6 +69,23 @@ class Config:
     # Tra 1 e 28: un valore sbagliato non deve né fermare l'avvio né far saltare i mesi corti.
     CORRISPETTIVI_EMAIL_DAY = min(max(int(_corr_day), 1), 28) if _corr_day.isdigit() else 5
 
+    # Link di pagamento Revolut (engine/online_payments.py). La chiave API si
+    # incolla nella pagina Sistema e resta cifrata nel database: qui non c'è.
+    # Indirizzo pubblico dei link: <indirizzo>/p/<codice>. Vuoto = link spenti:
+    # il sito è su GitHub Pages e il server ha «recupero» nel nome, quindi il
+    # cliente deve vedere un indirizzo suo (paga.sakecompany.com).
+    PAYMENT_LINK_URL = os.getenv("PAYMENT_LINK_URL", "").strip().rstrip("/")
+    try:
+        PAYMENT_LINK_DAYS = max(1, int(os.getenv("PAYMENT_LINK_DAYS", "90")))
+    except ValueError:
+        PAYMENT_LINK_DAYS = 90
+    REVOLUT_API_URL = os.getenv("REVOLUT_API_URL", "https://merchant.revolut.com").rstrip("/")
+    REVOLUT_API_VERSION = os.getenv("REVOLUT_API_VERSION", "2026-08-17")
+    # Dove Revolut manda gli avvisi: il server, non la pagina del cliente.
+    PUBLIC_API_URL = (os.getenv("PUBLIC_API_URL", "") or os.getenv("RENDER_EXTERNAL_URL", "")).strip().rstrip("/")
+    # La scheda del cliente negli avvisi interni.
+    APP_URL = os.getenv("APP_URL", "https://recupero.sakecompany.com").strip().rstrip("/")
+
     # Database
     # Use DATABASE_URL for PostgreSQL (Supabase) or fall back to SQLite
     DATABASE_URL = os.getenv(

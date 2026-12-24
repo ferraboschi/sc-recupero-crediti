@@ -5,6 +5,7 @@ import AgentBadges from '../components/AgentBadges'
 import StatsWidget from '../components/StatsWidget'
 import RiconciliazioneCascata from '../components/RiconciliazioneCascata'
 import SyncStatus from '../components/SyncStatus'
+import OnlinePayments from '../components/OnlinePayments'
 
 const ACTION_LABELS = {
   first_contact: 'I Contatto',
@@ -371,7 +372,7 @@ export default function Dashboard() {
   )}
   {data?.assegni?.in_incasso?.fatture > 0 && (
     <p className="text-xs text-txt-muted">
-      In incasso (assegni): {data.assegni.in_incasso.fatture} fattur{data.assegni.in_incasso.fatture === 1 ? 'a' : 'e'} · {formatCurrency(data.assegni.in_incasso.importo)} — comprese nello scaduto totale, fuori dal lavorabile.
+      In incasso (assegni e pagamenti online): {data.assegni.in_incasso.fatture} fattur{data.assegni.in_incasso.fatture === 1 ? 'a' : 'e'} · {formatCurrency(data.assegni.in_incasso.importo)} — comprese nello scaduto totale, fuori dal lavorabile.
     </p>
   )}
   {data?.assegni?.oltre_data_prevista > 0 && (
@@ -461,6 +462,9 @@ export default function Dashboard() {
       {/* Riconciliazione: la cascata che chiude i conti + l'evoluzione.
           IN CIMA, prima delle KPI: è la lettura d'insieme che spiega da dove
           nasce ogni numero (scaduto → deduzioni → lavorabile → recuperato). */}
+      {/* Incassi arrivati dai link di pagamento: cosa c'è da registrare su FatturaPro */}
+      <OnlinePayments />
+
       <RiconciliazioneCascata formatCurrency={formatCurrency} />
 
       {/* Top Stats */}
