@@ -520,7 +520,7 @@ class TestRun:
         _inv(test_db_session, other, "GOOD/1", 100.0, TOMORROW)
         original = re_mod.compose
 
-        def exploding(customer, invoice, overdue, today=None):
+        def exploding(customer, invoice, overdue, today=None, pay_url=None):
             if invoice.invoice_number == "BAD/1":
                 raise RuntimeError("boom")
             return original(customer, invoice, overdue)
@@ -1732,7 +1732,7 @@ class TestOneEmailPerCustomer:
         x = _inv(test_db_session, other, "X/1", 70.0, TOMORROW)
         original = re_mod.compose_many
 
-        def exploding(customer, invoices, overdue, today=None):
+        def exploding(customer, invoices, overdue, today=None, pay_url=None):
             if len(invoices) > 1:
                 raise RuntimeError("boom")
             return original(customer, invoices, overdue, today)
@@ -3021,3 +3021,94 @@ class TestOneEmailPerCustomerChainAndBrokenCopies:
         _inv(test_db_session, other, "X/MAR", 20.0, date(2026, 11, 17))    # lunedì vuoto per lui: non letta
         loaded = {inv.invoice_number for inv in re_mod._round_invoices(test_db_session, [friday])}
         assert loaded == {"VEN/1", "LUN/1", "X/VEN"}
+
+
+# ── Link di pagamento (Revolut) ──────────────────────────────────────
+
+LINE = "Se preferisce, può pagare online, dalla Sua banca o con carta: "
+
+
+def _links_on(s, emails=True):
+    from backend.database import RevolutAccount
+    s.add(RevolutAccount(id=1, api_key_enc="x", status="collegato", links_on=True, emails_on=emails))
+    s.commit()
+
+
+@pytest.fixture
+def pay_address(monkeypatch):
+    from backend.config import config
+    monkeypatch.setattr(config, "PAYMENT_LINK_URL", "https://paga.example.test")
+
+
+@pytest.mark.usefixtures("pay_address")
+class TestPaymentLine:
+    def test_off_the_text_is_the_approved_one(self, test_db_session):
+        from backend.database import PaymentLink
+        _links_on(test_db_session, emails=False)
+        _inv(test_db_session, _cust(test_db_session), "10/2026", 100.0, TOMORROW)
+        _, mailer = _real_round(test_db_session)
+        assert len(mailer.sent) == 1 and "online" not in mailer.sent[0]["text"]
+        assert test_db_session.query(PaymentLink).count() == 0
+
+    def test_on_every_email_has_its_own_link_and_keeps_the_iban(self, test_db_session):
+        from backend.database import PaymentLink
+        from backend.engine.online_payments import last_links, link_url
+        _links_on(test_db_session)
+        a, b = _cust(test_db_session), _cust(test_db_session, "Altro Srl", "info@altro.it", partita_iva="01234567897")
+        first = _inv(test_db_session, a, "10/2026", 100.0, TOMORROW)
+        _inv(test_db_session, b, "11/2026", 50.0, TOMORROW)
+        summary, mailer = _real_round(test_db_session)
+        assert summary["sent"] == 2
+        links = {ln.customer_id: ln for ln in test_db_session.query(PaymentLink)}
+        assert links[a.id].invoice_ids == [first.id] and links[a.id].channel == "automatica"
+        mail = next(m for m in mailer.sent if m["to"] == [a.email])
+        url = link_url(links[a.id])
+        assert f"\n\n{LINE}{url}\n\n" in mail["text"] and "IBAN" in mail["text"]
+        assert f'<a href="{url}">{url}</a>' in mail["html"]
+        assert [ln.id for ln in last_links(test_db_session, a.id)] == [links[a.id].id]
+
+    def test_a_refused_email_leaves_no_link_in_the_customer_page(self, test_db_session):
+        from backend.engine.online_payments import last_links
+        _links_on(test_db_session)
+        c = _cust(test_db_session)
+        _inv(test_db_session, c, "10/2026", 100.0, TOMORROW)
+        _real_round(test_db_session, FakeMailer(fail_times=9))
+        assert last_links(test_db_session, c.id) == []
+
+    def test_a_broken_link_never_stops_the_email(self, test_db_session, monkeypatch):
+        from backend.engine import online_payments
+        _links_on(test_db_session)
+        _inv(test_db_session, _cust(test_db_session), "10/2026", 100.0, TOMORROW)
+        monkeypatch.setattr(online_payments, "link_for", lambda *a, **k: 1 / 0)
+        summary, mailer = _real_round(test_db_session)
+        assert summary["sent"] == 1 and "online" not in mailer.sent[0]["text"] and "IBAN" in mailer.sent[0]["text"]
+
+    def test_try_out_and_test_address_show_an_example_only(self, test_db_session):
+        from backend.database import PaymentLink
+        from backend.engine.reminder_email import send_test
+        _links_on(test_db_session)
+        inv = _inv(test_db_session, _cust(test_db_session), "10/2026", 100.0, TOMORROW)
+        mailer = FakeMailer()
+        send_test(test_db_session, inv.id, "prova@interno.test", mailer=mailer, cfg=_real_cfg())
+        assert "/p/esempio" in mailer.sent[0]["text"]
+        assert test_db_session.query(PaymentLink).count() == 0
+
+    def test_retried_email_keeps_the_same_link(self, test_db_session):
+        """Rifiutata e ritentata: stessa chiave, stesso link, nessun doppione."""
+        from backend.database import PaymentLink
+        _links_on(test_db_session)
+        _inv(test_db_session, _cust(test_db_session), "10/2026", 100.0, TOMORROW)
+        _real_round(test_db_session, FakeMailer(fail_times=9))
+        first = [ln.code for ln in test_db_session.query(PaymentLink)]
+        _, mailer = _real_round(test_db_session)
+        assert [ln.code for ln in test_db_session.query(PaymentLink)] == first and len(first) == 1
+        assert len(mailer.sent) == 1 and f"/p/{first[0]}" in mailer.sent[0]["text"]
+
+    def test_the_link_asks_only_the_invoices_of_the_email(self, test_db_session):
+        from backend.database import PaymentLink
+        _links_on(test_db_session)
+        c = _cust(test_db_session)
+        due = _inv(test_db_session, c, "10/2026", 100.0, TOMORROW)
+        _inv(test_db_session, c, "09/2026", 70.0, TODAY - timedelta(days=40), days_overdue=40)
+        _, mailer = _real_round(test_db_session)
+        assert len(mailer.sent) == 1 and test_db_session.query(PaymentLink).one().invoice_ids == [due.id]

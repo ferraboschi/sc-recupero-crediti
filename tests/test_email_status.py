@@ -738,7 +738,7 @@ class TestReminderNextToTheName:
             ("promemoria", "sent", "Promemoria 10/11"),
             ("promemoria", "stuck", "Promemoria fermo 18/11"),
             ("promemoria", "missing", "Promemoria non partito: scadenza stimata"),
-            ("promemoria", "closed", "Promemoria non partito: assegno in incasso"),
+            ("promemoria", "closed", "Promemoria non partito: in incasso"),
         ]
 
     def test_each_customer_gets_only_its_own(self, test_db_session):
@@ -1731,7 +1731,7 @@ class TestSentLog:
         [day] = data["days"]
         assert (day["sent"], day["missing"], day["stuck"]) == (0, 1, 0)
         assert sorted((e["state"], e["state_label"]) for e in day["items"]) == [
-            ("closed", "Non partita: assegno in incasso"), ("missing", "Non partita: senza email")]
+            ("closed", "Non partita: in incasso"), ("missing", "Non partita: senza email")]
         assert data["totals"]["week_missing"] == 1 and data["stuck"] == []
 
     def test_a_second_notice_skipped_by_the_round_is_not_a_fact_of_a_day(self, test_db_session):

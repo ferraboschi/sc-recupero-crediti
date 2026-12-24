@@ -824,7 +824,7 @@ class TestRun:
         _sync(test_db_session)
         real = fu.compose_followup
 
-        def flaky(customer, invoices, overdue, today=None):
+        def flaky(customer, invoices, overdue, today=None, pay_url=None):
             if invoices[0].id == a.id:
                 raise RuntimeError("boom")
             return real(customer, invoices, overdue, today)
@@ -2114,7 +2114,7 @@ class TestOneEmailPerCustomer:
         other = _due(test_db_session, _other(test_db_session, 9), num="X/1")
         real = fu.compose_followup
 
-        def flaky(customer, invoices, overdue, today=None):
+        def flaky(customer, invoices, overdue, today=None, pay_url=None):
             if customer.id == c.id:
                 raise RuntimeError("boom")
             return real(customer, invoices, overdue, today)
@@ -3341,3 +3341,22 @@ class TestChainedDueDatesAcrossTheWeekend:
         _sync(test_db_session, now=_at(monday))
         mon = run_followups(test_db_session, now_utc=_at(monday), mailer=mailer, cfg=_on_cfg())
         assert mon["sent"] == 0 and len(mailer.sent) == 1
+
+
+# ── Link di pagamento (Revolut) ──────────────────────────────────────
+
+def test_second_notice_has_its_own_payment_link(test_db_session, monkeypatch):
+    monkeypatch.setattr(fu.config, "PAYMENT_LINK_URL", "https://paga.example.test")
+    from backend.database import PaymentLink, RevolutAccount
+    test_db_session.add(RevolutAccount(id=1, api_key_enc="x", status="collegato", links_on=True, emails_on=True))
+    c = _cust(test_db_session)
+    a, b = _inv(test_db_session, c, "10/2026", 100.0, DUE7), _inv(test_db_session, c, "11/2026", 50.0, DUE7)
+    _reminded(test_db_session, a)
+    _reminded(test_db_session, b)
+    _sync(test_db_session)
+    mailer = FakeMailer()
+    run_followups(test_db_session, mailer=mailer, cfg=_on_cfg())
+    link = test_db_session.query(PaymentLink).one()
+    assert len(mailer.sent) == 1 and link.invoice_ids == [a.id, b.id]
+    assert f"può pagare online, dalla Sua banca o con carta: {fu.config.PAYMENT_LINK_URL}/p/{link.code}\n" in mailer.sent[0]["text"]
+    assert "IBAN" in mailer.sent[0]["text"]

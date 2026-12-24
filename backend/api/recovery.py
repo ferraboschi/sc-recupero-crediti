@@ -14,12 +14,13 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from io import BytesIO
 
 from backend.config import config
 from backend.database import get_session, Customer, Invoice, RecoveryAction, ActivityLog
 from backend.engine.agents import agents_from_tags
+from backend.engine.online_payments import mark_shared as mark_link_shared
 from backend.engine.cases import (
     CONTACT_TYPES, business_day_start, contact_count, ensure_open_case,
     get_open_case, is_overdue_unpaid, schedule_next_action, close_case,
@@ -28,13 +29,17 @@ from backend.engine.cases import (
 from backend.engine.action_invoices import (
     set_action_invoices, delivered_invoice_ids, per_invoice_sollecito_stats,
 )
+from backend.engine.steps import (
+    StepError, describe_actions, is_settled, italian_day as _italian_day, mentioned_text, parse_step,
+    plan_step, refresh_next_action, release_invoices, restore_released, step_logs,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 from backend.engine.cases import SOLLECITO_CHANNELS, CHANNEL_LABELS  # noqa: E402
 WHATSAPP_CHANNELS = SOLLECITO_CHANNELS  # nome storico: oggi = tutti i canali di sollecito
-_AUTO_NOTE_RE = re.compile(r"Sollecito n\. \d+ via [^()]+ \(\d+ fattur\w*\)")
+_AUTO_NOTE_RE = re.compile(r"Sollecito n\. \d+ via [^()]+ \(\d+ fattur\w*\)(\. Segnalate anche [^.]+)?")
 
 
 def _relabel_auto_note(notes, channel):
@@ -60,9 +65,29 @@ class NotesUpdate(BaseModel):
     notes: Optional[str] = None
 
 
+class NextStep(BaseModel):
+    """Il passo successivo scelto dall'operatore, solo sulle fatture citate."""
+    type: str  # sollecito / telefonata / avvocato
+    date: str  # YYYY-MM-DD
+
+
+class StepCreate(BaseModel):
+    invoice_ids: List[int]
+    next_step: NextStep
+    note: Optional[str] = Field(None, max_length=1000)
+
+
 class SollecitoCreate(BaseModel):
     invoice_ids: List[int] = []
     channel: str = "whatsapp_copy"  # whatsapp_copy / whatsapp_link
+    # Assente = progressione automatica (+7, +14, +30 giorni).
+    next_step: Optional[NextStep] = None
+    # Quante altre fatture il messaggio segnala, oltre a quelle sollecitate.
+    mentioned_overdue: int = Field(0, ge=0, le=9999)
+    mentioned_upcoming: int = Field(0, ge=0, le=9999)
+    note: Optional[str] = Field(None, max_length=1000)
+    # Codice del link di pagamento che sta nel testo copiato, se c'è.
+    payment_link: Optional[str] = Field(None, max_length=40)
 
 
 def _serialize_action(a: RecoveryAction) -> dict:
@@ -83,17 +108,6 @@ def _serialize_action(a: RecoveryAction) -> dict:
 
 
 # --- Utilizzo: registro giorno-per-giorno del lavoro reale (sola lettura) ---
-
-def _italian_day(dt: datetime) -> date:
-    """Giorno di calendario ITALIANO di un timestamp salvato in UTC naive.
-
-    created_at e' scritto con datetime.utcnow() (UTC, senza tzinfo): il server
-    gira in UTC, quindi date() nudo sposterebbe il confine di giornata a
-    mezzanotte UTC (l'1-2 di notte italiane). Coerente con business_day_start.
-    """
-    tz = ZoneInfo(config.TIMEZONE)
-    return dt.replace(tzinfo=timezone.utc).astimezone(tz).date()
-
 
 @router.get("/utilizzo")
 def get_utilizzo(session: Session = Depends(get_session)):
@@ -126,6 +140,8 @@ def get_utilizzo(session: Session = Depends(get_session)):
         )
         .join(Customer, Customer.id == RecoveryAction.customer_id)
         .filter(RecoveryAction.channel.isnot(None))
+        # Una telefonata PIANIFICATA ha già il canale ma non è ancora lavoro fatto.
+        .filter(RecoveryAction.completed_at.isnot(None))
         .filter(RecoveryAction.cancelled.isnot(True))
         .all()
     )
@@ -168,6 +184,96 @@ def get_utilizzo(session: Session = Depends(get_session)):
 
 # --- Registrazione solleciti (Copia Messaggio / WhatsApp) ---
 
+def _parse_step(step: Optional[NextStep]):
+    if step is None:
+        return None
+    try:
+        return parse_step(step.type, step.date)
+    except StepError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+def _customer_next(customer: Customer) -> dict:
+    return {
+        "action_type": customer.next_action_type,
+        "scheduled_date": customer.next_action_date.isoformat() if customer.next_action_date else None,
+    }
+
+
+def _sollecito_note(n: int, channel_label: str, cited_ids: List[int], body: SollecitoCreate) -> str:
+    text = f"Sollecito n. {n} via {channel_label} ({len(cited_ids)} fatture)"
+    others = mentioned_text(body.mentioned_overdue, body.mentioned_upcoming)
+    if others:
+        text += f". Segnalate anche {others}"
+    if (body.note or "").strip():
+        text += f". Nota: {body.note.strip()}"
+    return text
+
+
+def _plan_chosen_step(session, customer, case, invoice_ids, step, action_id: int, note=None) -> dict:
+    """Il passo scelto sostituisce, per QUESTE fatture, quello già in agenda."""
+    kind, when = step
+    todo = plan_step(session, customer, case, invoice_ids, kind, when, note)
+    released = release_invoices(
+        session, customer, case, invoice_ids, f"superseded_by_sollecito:{action_id or todo.id}", keep_id=todo.id)
+    session.flush()
+    refresh_next_action(session, customer, case.id)
+    return {
+        "id": todo.id, "action_type": todo.action_type, "scheduled_date": when.isoformat(),
+        "title": describe_actions(session, [todo])[todo.id]["title"], "released": released,
+    }
+
+
+@router.post("/customers/{customer_id}/steps")
+def create_step(customer_id: int, body: StepCreate, session: Session = Depends(get_session)):
+    """«Solo promemoria»: nessun contatto adesso, solo il passo in calendario
+    sulle fatture scelte."""
+    step = _parse_step(body.next_step)
+    customer = session.query(Customer).filter(Customer.id == customer_id).with_for_update().first()
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found")
+    if customer.excluded:
+        raise HTTPException(status_code=409, detail="Cliente escluso dal recupero crediti")
+    ids = sorted(set(body.invoice_ids))
+    workable = {inv.id for inv in customer.invoices if is_overdue_unpaid(inv)}
+    if not ids or not set(ids) <= workable:
+        raise HTTPException(
+            status_code=400, detail="Scegli almeno una fattura scaduta di questo cliente, non pagata né contestata")
+    case = ensure_open_case(session, customer)
+    session.flush()
+    planned = _plan_chosen_step(session, customer, case, ids, step, 0, body.note)
+    session.add(ActivityLog(
+        action="step_planned", entity_type="recovery_action", entity_id=planned["id"],
+        details={"customer": customer.ragione_sociale, "case_id": case.id, "invoice_ids": ids,
+                 "scheduled_date": planned["scheduled_date"], "released": planned["released"]},
+    ))
+    session.commit()
+    planned.pop("released")
+    return {"planned": True, "next_action": planned}
+
+
+@router.delete("/customers/{customer_id}/steps/{step_id}")
+def delete_step(customer_id: int, step_id: int, session: Session = Depends(get_session)):
+    """Toglie un passo dal calendario; i promemoria che aveva sostituito tornano."""
+    todo = session.query(RecoveryAction).filter(
+        RecoveryAction.id == step_id, RecoveryAction.customer_id == customer_id).first()
+    if not todo or todo.action_type not in CONTACT_TYPES + ("lawyer",):
+        raise HTTPException(status_code=404, detail="Promemoria non trovato")
+    if todo.completed_at or todo.cancelled:
+        raise HTTPException(status_code=400, detail="Promemoria già chiuso")
+    todo.cancelled = True
+    todo.cancelled_reason = "undo"
+    restored = restore_released(
+        session, step_logs(session, todo.id, "step_planned"), f"superseded_by_sollecito:{todo.id}")
+    session.flush()
+    customer = session.get(Customer, customer_id)
+    refresh_next_action(session, customer, todo.case_id)
+    session.add(ActivityLog(action="step_removed", entity_type="recovery_action", entity_id=todo.id,
+                            details={"customer_id": customer_id, "restored_pending": restored}))
+    session.commit()
+    return {"removed": True, "restored_pending": restored}
+
+
 @router.post("/customers/{customer_id}/solleciti")
 def register_sollecito(
     customer_id: int,
@@ -187,6 +293,7 @@ def register_sollecito(
     """
     if body.channel not in WHATSAPP_CHANNELS:
         raise HTTPException(status_code=400, detail=f"Canale non valido: {body.channel}")
+    step = _parse_step(body.next_step)
 
     try:
         # Lock del cliente per rendere atomico dedup-check + insert
@@ -249,6 +356,9 @@ def register_sollecito(
             else sorted(inv.id for inv in overdue)
         )
 
+        if body.payment_link:
+            mark_link_shared(session, body.payment_link, customer.id)
+
         case = ensure_open_case(session, customer)
         today = date.today()
         now = datetime.utcnow()
@@ -300,7 +410,16 @@ def register_sollecito(
                 ))
                 a.channel = body.channel
                 a.notes = _relabel_auto_note(a.notes, body.channel)
-            if changed:
+            if step:
+                planned = _plan_chosen_step(session, customer, case, already, step, existing.id)
+                released = planned.pop("released")
+                session.add(ActivityLog(
+                    action="sollecito_step_changed", entity_type="recovery_action", entity_id=existing.id,
+                    details={"customer": customer.ragione_sociale, "case_id": case.id, "plan_id": planned["id"],
+                             "invoice_ids": already, "next_step": planned["scheduled_date"],
+                             "released": released},
+                ))
+            if changed or step or body.payment_link:
                 session.commit()
             prev_all = per_invoice_sollecito_stats(session, existing.invoice_ids or [])
             n_existing = min((prev_all.get(i, {}).get("count", 1) for i in (existing.invoice_ids or [])), default=1) + inherited
@@ -311,11 +430,11 @@ def register_sollecito(
                 "already_registered_today": True,
                 "action_id": existing.id,
                 "sollecito_n": n_existing,
-                "next_action": {
-                    "action_type": customer.next_action_type,
-                    "scheduled_date": customer.next_action_date.isoformat() if customer.next_action_date else None,
-                },
+                "next_action": planned if step else _customer_next(customer),
             }
+        # Il passo scelto vale per tutte le fatture della selezione, anche per
+        # quelle già sollecitate oggi.
+        step_ids = cited_ids
         cited_ids = rest
 
         # Numerazione PER-FATTURA: il numero del sollecito è quello delle
@@ -336,7 +455,9 @@ def register_sollecito(
         # 2) stesso STADIO oggi → si unisce a quel sollecito. Due stadi diversi
         #    nello stesso giorno (1° per la nuova, 2° per le vecchie) sono DUE
         #    solleciti distinti.
-        existing_today = next((a for a in todays if a.action_type == action_type), None)
+        #    Col passo scelto dall'operatore ogni invio resta a sé: due gruppi
+        #    di fatture possono avere giorni diversi.
+        existing_today = None if step else next((a for a in todays if a.action_type == action_type), None)
 
         if existing_today:
             merged = sorted(set((existing_today.invoice_ids or []) + cited_ids))
@@ -346,6 +467,12 @@ def register_sollecito(
             # Dual-write della tabella di join: le fatture appena aggiunte
             # dal secondo copy odierno ereditano lo stesso sollecito.
             set_action_invoices(session, existing_today.id, merged)
+            # Anche il promemoria nato da quel sollecito copre le nuove.
+            logs = step_logs(session, existing_today.id, "sollecito", "sollecito_step_changed")
+            plan_id = logs[-1].get("plan_id") if logs else None
+            plan = session.get(RecoveryAction, plan_id) if plan_id else None
+            if plan is not None and plan.completed_at is None and not plan.cancelled and plan.invoice_ids:
+                plan.invoice_ids = sorted(set(plan.invoice_ids) | set(cited_ids))
             session.flush()
             _refresh_customer_status(session, customer, case)
             session.add(ActivityLog(
@@ -360,19 +487,8 @@ def register_sollecito(
                 "already_registered_today": True,
                 "action_id": existing_today.id,
                 "sollecito_n": n,
-                "next_action": {
-                    "action_type": customer.next_action_type,
-                    "scheduled_date": customer.next_action_date.isoformat() if customer.next_action_date else None,
-                },
+                "next_action": _customer_next(customer),
             }
-
-        # Soppianta i todo di contatto pendenti (NON quelli legali)
-        pending_contacts = session.query(RecoveryAction).filter(
-            RecoveryAction.case_id == case.id,
-            RecoveryAction.action_type.in_(CONTACT_TYPES),
-            RecoveryAction.completed_at.is_(None),
-            RecoveryAction.cancelled.isnot(True),
-        ).all()
 
         channel_label = CHANNEL_LABELS.get(body.channel, body.channel)
 
@@ -385,7 +501,7 @@ def register_sollecito(
             outcome="contacted",
             channel=body.channel,
             invoice_ids=cited_ids,
-            notes=f"Sollecito n. {n} via {channel_label} ({len(cited_ids)} fatture)",
+            notes=_sollecito_note(n, channel_label, cited_ids, body),
         )
         session.add(action)
         session.flush()
@@ -396,11 +512,18 @@ def register_sollecito(
         # che seguono (schedule_next_action, rollup) anche senza autoflush.
         session.flush()
 
-        for p in pending_contacts:
-            p.cancelled = True
-            p.cancelled_reason = f"superseded_by_sollecito:{action.id}"
-
-        next_action = schedule_next_action(session, customer, case, n, superseded_by=action.id)
+        # I promemoria di contatto che riguardavano queste fatture sono
+        # superati; quelli su ALTRE fatture restano in agenda. Quello legale si
+        # tocca solo se l'operatore ha scelto lui il passo.
+        next_action, planned = None, None
+        if step:
+            planned = _plan_chosen_step(session, customer, case, step_ids, step, action.id)
+            released = planned.pop("released")
+        else:
+            released = release_invoices(
+                session, customer, case, cited_ids, f"superseded_by_sollecito:{action.id}", types=CONTACT_TYPES)
+            next_action = schedule_next_action(
+                session, customer, case, n, superseded_by=action.id, invoice_ids=cited_ids)
         # Stato cliente = rollup PER-FATTURA (il peggiore fra le scadute): un
         # 1° sollecito sulla fattura nuova NON retrocede un cliente che è già
         # al 2° sulle vecchie. flush prima: il refresh legge i todo dal DB.
@@ -417,6 +540,8 @@ def register_sollecito(
                 "sollecito_n": n,
                 "channel": body.channel,
                 "invoice_ids": cited_ids,
+                "plan_id": planned["id"] if planned else (next_action.id if next_action else None),
+                "released": released,
             },
         ))
         session.commit()
@@ -425,14 +550,12 @@ def register_sollecito(
             "registered": True,
             "action_id": action.id,
             "sollecito_n": n,
-            "superseded_pending": len(pending_contacts),
-            "next_action": {
+            "superseded_pending": len(released["cancelled"]),
+            "next_action": planned or ({
+                "id": next_action.id,
                 "action_type": next_action.action_type,
                 "scheduled_date": next_action.scheduled_date.isoformat(),
-            } if next_action else {
-                "action_type": customer.next_action_type,
-                "scheduled_date": customer.next_action_date.isoformat() if customer.next_action_date else None,
-            },
+            } if next_action else _customer_next(customer)),
         }
 
     except HTTPException:
@@ -469,25 +592,26 @@ def undo_sollecito(
         action.cancelled = True
         action.cancelled_reason = "undo"
 
-        # Ripristina i todo soppiantati da QUESTO sollecito
-        superseded = session.query(RecoveryAction).filter(
-            RecoveryAction.case_id == action.case_id,
-            RecoveryAction.cancelled_reason == f"superseded_by_sollecito:{action.id}",
-        ).all()
-        for p in superseded:
-            p.cancelled = False
-            p.cancelled_reason = None
-
-        # Rimuove la prossima azione auto-pianificata da questo sollecito
-        auto_next = session.query(RecoveryAction).filter(
-            RecoveryAction.case_id == action.case_id,
-            RecoveryAction.completed_at.is_(None),
-            RecoveryAction.cancelled.isnot(True),
-            RecoveryAction.created_at >= action.created_at,
-            RecoveryAction.notes.like("Auto-pianificata dopo il%"),
-        ).all()
+        # Rimuove il passo messo in calendario da questo sollecito
+        logs = step_logs(session, action.id, "sollecito", "sollecito_step_changed")
+        plan_ids = [log["plan_id"] for log in logs if log.get("plan_id")]
+        if plan_ids:
+            auto_next = [p for p in (session.get(RecoveryAction, i) for i in plan_ids)
+                         if p is not None and p.completed_at is None]
+        else:  # registrati prima che il registro dicesse quale
+            auto_next = session.query(RecoveryAction).filter(
+                RecoveryAction.case_id == action.case_id,
+                RecoveryAction.completed_at.is_(None),
+                RecoveryAction.cancelled.isnot(True),
+                RecoveryAction.created_at >= action.created_at,
+                RecoveryAction.notes.like("Auto-pianificata dopo il%"),
+            ).all()
         for nxt in auto_next:
             session.delete(nxt)
+        session.flush()
+
+        # Ripristina i todo soppiantati da QUESTO sollecito
+        restored = restore_released(session, logs, f"superseded_by_sollecito:{action.id}", skip=plan_ids)
 
         customer = session.query(Customer).filter(Customer.id == customer_id).first()
         case = get_open_case(session, customer_id)
@@ -499,13 +623,13 @@ def undo_sollecito(
             action="sollecito_undo",
             entity_type="recovery_action",
             entity_id=action.id,
-            details={"customer_id": customer_id, "restored_pending": len(superseded)},
+            details={"customer_id": customer_id, "restored_pending": restored},
         ))
         session.commit()
 
         return {
             "undone": True,
-            "restored_pending": len(superseded),
+            "restored_pending": restored,
             "removed_next_actions": len(auto_next),
         }
 
@@ -651,12 +775,15 @@ def create_action(
         # già un todo di contatto (o un sollecito WhatsApp registrato oggi)
         # duplicherebbe la progressione.
         if case and action.action_type in CONTACT_TYPES:
-            pending_contact = session.query(RecoveryAction).filter(
+            # Con fatture precise il doppione è solo quello sulle STESSE fatture.
+            wanted = set(action.invoice_ids or [])
+            pending_contact = next((p for p in session.query(RecoveryAction).filter(
                 RecoveryAction.case_id == case.id,
                 RecoveryAction.action_type.in_(CONTACT_TYPES),
                 RecoveryAction.completed_at.is_(None),
                 RecoveryAction.cancelled.isnot(True),
-            ).first()
+            ).order_by(RecoveryAction.id.asc()).all()
+                if not wanted or not p.invoice_ids or wanted.intersection(p.invoice_ids)), None)
             if pending_contact:
                 raise HTTPException(
                     status_code=409,
@@ -795,6 +922,19 @@ def complete_action(
         if action.completed_at:
             raise HTTPException(status_code=400, detail="Azione già completata")
 
+        # Passo su fatture precise che oggi non si possono sollecitare (assegno
+        # in mano, contestate): non si registra un contatto su di loro.
+        if action.action_type in CONTACT_TYPES and action.invoice_ids:
+            owner = session.query(Customer).filter(Customer.id == customer_id).first()
+            by_id = {inv.id: inv for inv in (owner.invoices if owner else [])}
+            open_ones = [by_id[i] for i in action.invoice_ids if i in by_id and not is_settled(by_id[i])]
+            if open_ones and not any(is_overdue_unpaid(inv) for inv in open_ones):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Le fatture di questo passo sono in incasso o contestate: "
+                           "non c'è nulla da sollecitare adesso. Sposta il passo o toglilo.",
+                )
+
         action.completed_at = datetime.utcnow()
         if outcome:
             action.outcome = outcome
@@ -826,7 +966,13 @@ def complete_action(
                         cited = [inv.id for inv in customer.invoices if is_overdue_unpaid(inv)]
                         action.invoice_ids = cited
                         session.flush()
-                        set_action_invoices(session, action.id, cited)
+                    else:
+                        # Passo pianificato su fatture precise: il contatto
+                        # vale per quelle, tolte le già saldate e quelle che
+                        # oggi non si sollecitano (in incasso, contestate).
+                        workable = {inv.id for inv in customer.invoices if is_overdue_unpaid(inv)}
+                        action.invoice_ids = [i for i in action.invoice_ids if i in workable]
+                    set_action_invoices(session, action.id, action.invoice_ids)
                     session.flush()  # righe di join visibili anche senza autoflush
                     # n PER-FATTURA, esattamente come register_sollecito (le
                     # fatture citate hanno già la riga di questo contatto):
@@ -840,7 +986,8 @@ def complete_action(
                         n = contact_count(session, case)
                     if _has_unlinked_contacts(session, case):
                         n = max(n, contact_count(session, case))
-                    next_action = schedule_next_action(session, customer, case, n, superseded_by=action.id)
+                    next_action = schedule_next_action(
+                        session, customer, case, n, superseded_by=action.id, invoice_ids=ids)
                     # Stato cliente = rollup PER-FATTURA (non il contatore di
                     # pratica): altrimenti il prossimo refresh lo cambierebbe.
                     session.flush()
@@ -854,7 +1001,13 @@ def complete_action(
                     # PRIMA chiusura legale della pratica = consegna di tutte
                     # le scadute. Se esiste già una consegna, questo è un
                     # FOLLOW-UP: non consegna nulla di nuovo ([] esplicito).
-                    to_deliver = [] if already else [inv.id for inv in overdue_objs]
+                    # Il passo pianificato su fatture precise consegna quelle.
+                    planned_ids = list(action.invoice_ids or [])
+                    if planned_ids:
+                        to_deliver = [inv.id for inv in overdue_objs
+                                      if inv.id in planned_ids and inv.id not in already]
+                    else:
+                        to_deliver = [] if already else [inv.id for inv in overdue_objs]
                     action.invoice_ids = to_deliver
                     session.flush()
                     set_action_invoices(session, action.id, to_deliver)
@@ -867,10 +1020,11 @@ def complete_action(
                         action_type="lawyer",
                         scheduled_date=next_date,
                         notes="Auto-pianificata: follow-up avvocato",
+                        invoice_ids=to_deliver or planned_ids or None,
                     )
                     session.add(next_action)
-                    customer.next_action_date = next_date
-                    customer.next_action_type = "lawyer"
+                    session.flush()
+                    refresh_next_action(session, customer, case.id)
                 customer.updated_at = datetime.utcnow()
 
         session.commit()
@@ -972,9 +1126,12 @@ def reschedule_action(
         # Update the action's scheduled date
         action.scheduled_date = parsed_date
 
-        # Propagate to customer's next_action_date
-        # (only if this action is the one driving the current schedule)
+        # La prossima azione del cliente è il primo passo in agenda: con più
+        # gruppi di fatture non è detto che sia quello appena spostato.
         customer.next_action_date = parsed_date
+        session.flush()
+        if action.completed_at is None and not action.cancelled:
+            refresh_next_action(session, customer, action.case_id)
 
         session.commit()
 
@@ -988,7 +1145,7 @@ def reschedule_action(
             "action_id": action_id,
             "old_date": old_date.isoformat() if old_date else None,
             "new_date": parsed_date.isoformat(),
-            "customer_next_action_date": customer.next_action_date.isoformat(),
+            "customer_next_action_date": customer.next_action_date.isoformat() if customer.next_action_date else None,
         }
 
     except HTTPException:

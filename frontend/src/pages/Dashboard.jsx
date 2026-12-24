@@ -5,6 +5,8 @@ import AgentBadges from '../components/AgentBadges'
 import StatsWidget from '../components/StatsWidget'
 import RiconciliazioneCascata from '../components/RiconciliazioneCascata'
 import SyncStatus from '../components/SyncStatus'
+import OnlinePayments from '../components/OnlinePayments'
+import { countLabel, shortDay, shortNumbers, sumDue } from '../utils/steps'
 
 const ACTION_LABELS = {
   first_contact: 'I Contatto',
@@ -28,6 +30,14 @@ const ACTION_BADGE_COLORS = {
   idle: 'bg-[rgba(148,163,184,0.15)] text-txt-muted',
   waiting: 'badge-promised',
 }
+
+// Fatture del passo in calendario: la scheda si apre già su quelle.
+const stepInvoices = (todo) => (['first_contact', 'second_contact', 'lawyer'].includes(todo.action_type) && todo.step?.invoices) || []
+
+// Un cliente può avere più passi in calendario, uno per gruppo di fatture:
+// nei totali il suo debito si conta una volta sola.
+const byCustomer = (items) => [...new Map(items.map(t => [t.customer_id, t])).values()]
+const customersOverdue = (items) => byCustomer(items).reduce((sum, t) => sum + (t.total_overdue || 0), 0)
 
 const PRIORITY_CONFIG = {
   overdue: { label: 'In Ritardo', bg: 'bg-accent-red/5', border: 'border-accent-red/20', badge: 'bg-accent-red text-dark-bg', dot: 'bg-accent-red' },
@@ -242,7 +252,7 @@ export default function Dashboard() {
   const renderTodoItem = (todo) => (
     <div
       key={todo.id}
-      onClick={() => navigate(`/customers/${todo.customer_id}`)}
+      onClick={() => navigate(`/customers/${todo.customer_id}${stepInvoices(todo).length ? `?fatture=${stepInvoices(todo).map(i => i.id).join(',')}` : ''}`)}
       className="flex items-center bg-dark-card rounded-lg px-4 py-3 cursor-pointer hover:bg-dark-cardHover transition-all border border-dark-border group"
     >
       <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -261,6 +271,12 @@ export default function Dashboard() {
           </span>
           {todo.partita_iva && (
             <span className="text-xs text-txt-muted font-mono">{todo.partita_iva}</span>
+          )}
+          {stepInvoices(todo).length > 0 && (
+            <p className="text-xs text-txt-secondary truncate">
+              {todo.step.title} su {countLabel(stepInvoices(todo).length)}, {formatCurrency(sumDue(stepInvoices(todo)))}: {shortNumbers(stepInvoices(todo))}
+              {todo.step.origin ? `. Fatto ${shortDay(todo.step.origin.date)}: ${todo.step.origin.title}` : ''}
+            </p>
           )}
           {/* Promemoria pre-scadenza: l'oggetto è la fattura in scadenza */}
           {todo.action_type === 'reminder' && (todo.invoices || []).length > 0 && (
@@ -303,7 +319,7 @@ export default function Dashboard() {
     const items = todosByPriority[priority]
     if (!items || items.length === 0) return null
     const config = PRIORITY_CONFIG[priority]
-    const sectionTotal = items.reduce((sum, t) => sum + (t.total_overdue || 0), 0)
+    const sectionTotal = customersOverdue(items)
     return (
       <div key={priority} className={`${config.bg} rounded-xl p-4 border ${config.border}`}>
         <div className="flex items-center justify-between mb-3">
@@ -326,7 +342,7 @@ export default function Dashboard() {
     )
   }
 
-  const totalTodoOverdue = todos.reduce((sum, t) => sum + (t.total_overdue || 0), 0)
+  const totalTodoOverdue = customersOverdue(todos)
 
   return (
     <div className="space-y-6">
@@ -371,7 +387,7 @@ export default function Dashboard() {
   )}
   {data?.assegni?.in_incasso?.fatture > 0 && (
     <p className="text-xs text-txt-muted">
-      In incasso (assegni): {data.assegni.in_incasso.fatture} fattur{data.assegni.in_incasso.fatture === 1 ? 'a' : 'e'} · {formatCurrency(data.assegni.in_incasso.importo)} — comprese nello scaduto totale, fuori dal lavorabile.
+      In incasso (assegni e pagamenti online): {data.assegni.in_incasso.fatture} fattur{data.assegni.in_incasso.fatture === 1 ? 'a' : 'e'} · {formatCurrency(data.assegni.in_incasso.importo)} — comprese nello scaduto totale, fuori dal lavorabile.
     </p>
   )}
   {data?.assegni?.oltre_data_prevista > 0 && (
@@ -461,6 +477,9 @@ export default function Dashboard() {
       {/* Riconciliazione: la cascata che chiude i conti + l'evoluzione.
           IN CIMA, prima delle KPI: è la lettura d'insieme che spiega da dove
           nasce ogni numero (scaduto → deduzioni → lavorabile → recuperato). */}
+      {/* Incassi arrivati dai link di pagamento: cosa c'è da registrare su FatturaPro */}
+      <OnlinePayments />
+
       <RiconciliazioneCascata formatCurrency={formatCurrency} />
 
       {/* Top Stats */}
@@ -471,7 +490,7 @@ export default function Dashboard() {
         {/* "Clienti da Gestire", non "Da Gestire": il chip omonimo della
             cascata conta FATTURE, questo conta AZIENDE — stessa etichetta
             con numeri diversi si leggeva come un bug. */}
-        <StatsWidget label="Clienti da Gestire" value={todos.length || 0} subtitle="numero aziende" color="blue" />
+        <StatsWidget label="Clienti da Gestire" value={byCustomer(todos).length} subtitle="numero aziende" color="blue" />
       </div>
 
       {/* Clienti Da Fare - with filters and sorting */}

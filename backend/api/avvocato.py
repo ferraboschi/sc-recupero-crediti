@@ -34,6 +34,7 @@ from backend.database import (
 from backend.engine.overdue import overdue_clause, in_incasso_clause
 from backend.engine.agents import agents_of
 from backend.engine.cases import get_open_case, CHANNEL_LABELS
+from backend.engine.steps import release_invoices
 from backend.engine.action_invoices import (
     per_invoice_sollecito_stats, per_invoice_actions, set_action_invoices,
     delivered_invoice_ids,
@@ -652,15 +653,9 @@ def handover_to_lawyer(
         # (auto-pianificati dopo il 2° sollecito) sono ridondanti e, se
         # completati dopo una consegna PARZIALE, consegnerebbero il resto in
         # modo implicito → si annullano.
-        pending_lawyer = session.query(RecoveryAction).filter(
-            RecoveryAction.case_id == case_open.id,
-            RecoveryAction.action_type == "lawyer",
-            RecoveryAction.completed_at.is_(None),
-            RecoveryAction.cancelled.isnot(True),
-        ).all()
-        for p in pending_lawyer:
-            p.cancelled = True
-            p.cancelled_reason = f"superseded_by_handover:{action.id}"
+        # I passi pianificati su fatture precise perdono solo le consegnate.
+        release_invoices(session, customer, case_open, to_deliver, f"superseded_by_handover:{action.id}",
+                         whole_types=("lawyer",))
         session.flush()
         all_delivered = delivered | set(to_deliver)
         remaining = [i for i in overdue_ids if i not in all_delivered]

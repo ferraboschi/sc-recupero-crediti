@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useCallback } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import client from '../api/client'
 import AgentBadges from '../components/AgentBadges'
+import StepCalendar from '../components/StepCalendar'
+import { todayIso } from '../utils/steps'
 import { EmailLegend, EmailStatusLine, EmailStatusNote, useEmailStatus } from '../components/EmailStatus'
 
 const ACTION_LABELS = {
@@ -34,10 +36,6 @@ const OUTCOME_LABELS = {
   no_answer: 'Non Risponde',
 }
 
-const WEEKDAYS = ['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom']
-const MONTH_NAMES = ['Gennaio', 'Febbraio', 'Marzo', 'Aprile', 'Maggio', 'Giugno',
-  'Luglio', 'Agosto', 'Settembre', 'Ottobre', 'Novembre', 'Dicembre']
-
 // Pipeline stage config – dark theme
 const PIPELINE_STAGES = [
   { key: 'idle', label: 'Da Gestire', color: 'bg-slate-500', textColor: 'text-txt-muted' },
@@ -52,14 +50,9 @@ export default function Attivita() {
   const navigate = useNavigate()
   // Email automatiche (promemoria e 2° avviso) sotto il nome di ogni cliente.
   const emailStatus = useEmailStatus()
-  const now = new Date()
-
-  // Calendar state
-  const [calYear, setCalYear] = useState(now.getFullYear())
-  const [calMonth, setCalMonth] = useState(now.getMonth() + 1)
-  const [calData, setCalData] = useState(null)
-  const [calLoading, setCalLoading] = useState(true)
-  const [selectedDay, setSelectedDay] = useState(null)
+  const [searchParams] = useSearchParams()
+  const asked = searchParams.get('giorno') || ''
+  const focusDay = /^\d{4}-\d{2}-\d{2}$/.test(asked) ? asked : null
 
   // Attivita data
   const [attivita, setAttivita] = useState(null)
@@ -73,18 +66,6 @@ export default function Attivita() {
 
   // Overlay modal state
   const [overlayType, setOverlayType] = useState(null)
-
-  const fetchCalendar = useCallback(async (y, m) => {
-    try {
-      setCalLoading(true)
-      const response = await client.get('/dashboard/calendar', { params: { year: y, month: m } })
-      setCalData(response.data)
-    } catch (err) {
-      console.error('Error fetching calendar:', err)
-    } finally {
-      setCalLoading(false)
-    }
-  }, [])
 
   const fetchAttivita = useCallback(async () => {
     try {
@@ -112,10 +93,6 @@ export default function Attivita() {
     fetchPipeline()
   }, [fetchAttivita, fetchPipeline])
 
-  useEffect(() => {
-    fetchCalendar(calYear, calMonth)
-  }, [calYear, calMonth, fetchCalendar])
-
   const formatCurrency = (value) =>
     new Intl.NumberFormat('it-IT', { style: 'currency', currency: 'EUR', minimumFractionDigits: 0, maximumFractionDigits: 0 }).format(value)
 
@@ -125,44 +102,9 @@ export default function Attivita() {
     return d.toLocaleDateString('it-IT')
   }
 
-  const prevMonth = () => {
-    if (calMonth === 1) { setCalMonth(12); setCalYear(calYear - 1) }
-    else setCalMonth(calMonth - 1)
-    setSelectedDay(null)
-  }
-  const nextMonth = () => {
-    if (calMonth === 12) { setCalMonth(1); setCalYear(calYear + 1) }
-    else setCalMonth(calMonth + 1)
-    setSelectedDay(null)
-  }
+  const todayStr = todayIso()
 
-  const todayStr = now.toISOString().split('T')[0]
-
-  // Build calendar grid
-  const buildCalendarDays = () => {
-    if (!calData) return []
-    const start = new Date(calData.start)
-    const end = new Date(calData.end)
-    const days = []
-    const d = new Date(start)
-    while (d <= end) {
-      const iso = d.toISOString().split('T')[0]
-      days.push({
-        date: iso,
-        day: d.getDate(),
-        isCurrentMonth: d.getMonth() + 1 === calMonth,
-        isToday: iso === todayStr,
-        actions: calData.days[iso] || [],
-      })
-      d.setDate(d.getDate() + 1)
-    }
-    return days
-  }
-
-  const calendarDays = buildCalendarDays()
-  const selectedDayActions = selectedDay && calData?.days?.[selectedDay] ? calData.days[selectedDay] : null
-
-  if (attivitaLoading && calLoading) {
+  if (attivitaLoading && !attivita) {
     return (
       <div className="flex items-center justify-center h-full">
         <div className="text-center">
@@ -193,6 +135,9 @@ export default function Attivita() {
 
   return (
     <div className="space-y-6">
+
+      {/* ── CALENDARIO: cosa è stato fatto, cosa c'è da fare, su quali fatture ── */}
+      <StepCalendar key={focusDay || 'oggi'} focusDay={focusDay} />
 
       {/* ── PIPELINE FUNNEL ── */}
       <div className="sc-card p-6">
@@ -381,153 +326,6 @@ export default function Attivita() {
           </div>
         )
       })()}
-
-      {/* ── CALENDAR ── */}
-      <div className="sc-card p-6">
-        <div className="flex items-center justify-between mb-1">
-          <div>
-            <h2 className="text-base font-bold text-txt-primary">Calendario Attività</h2>
-            <p className="text-xs text-txt-muted mt-0.5">
-              Clicca su un giorno con azioni per vederne i dettagli. Le azioni scadute sono in rosso.
-            </p>
-          </div>
-          <div className="flex items-center gap-3">
-            <button onClick={prevMonth} className="px-3 py-1.5 hover:bg-dark-cardHover rounded text-txt-secondary font-bold transition-colors">&lt;</button>
-            <span className="text-base font-semibold text-txt-primary min-w-[160px] text-center">
-              {MONTH_NAMES[calMonth - 1]} {calYear}
-            </span>
-            <button onClick={nextMonth} className="px-3 py-1.5 hover:bg-dark-cardHover rounded text-txt-secondary font-bold transition-colors">&gt;</button>
-          </div>
-        </div>
-
-        {calLoading ? (
-          <p className="text-txt-muted text-center py-8">Caricamento calendario...</p>
-        ) : (
-          <>
-            {/* Weekday headers */}
-            <div className="grid grid-cols-7 mb-2 mt-4">
-              {WEEKDAYS.map(d => (
-                <div key={d} className="text-center text-sm font-semibold text-txt-muted py-2">{d}</div>
-              ))}
-            </div>
-
-            {/* Calendar grid */}
-            <div className="grid grid-cols-7 gap-1">
-              {calendarDays.map((day) => {
-                const allActions = day.actions
-                const pendingActions = allActions.filter(a => !a.completed_at)
-                const completedActions = allActions.filter(a => a.completed_at)
-                const hasActions = allActions.length > 0
-                const isSelected = selectedDay === day.date
-                const isPast = day.date < todayStr
-                const allDone = hasActions && pendingActions.length === 0
-                return (
-                  <button
-                    key={day.date}
-                    onClick={() => hasActions ? setSelectedDay(isSelected ? null : day.date) : null}
-                    className={`relative p-2 text-center rounded-lg transition-colors min-h-[70px] flex flex-col items-center justify-start
-                      ${!day.isCurrentMonth ? 'text-txt-muted/40 bg-dark-surface/30' : 'text-txt-secondary'}
-                      ${day.isToday ? 'ring-2 ring-accent-teal font-bold bg-accent-teal/10' : ''}
-                      ${isSelected ? 'bg-accent-blue/15 ring-2 ring-accent-blue' : ''}
-                      ${allDone && !isSelected && !day.isToday ? 'bg-accent-green/5' : ''}
-                      ${hasActions && !allDone && !isSelected && !day.isToday ? (isPast ? 'bg-accent-red/5 hover:bg-accent-red/10' : 'bg-accent-amber/5 hover:bg-accent-amber/10') : ''}
-                      ${hasActions ? 'cursor-pointer' : 'cursor-default'}
-                      ${!hasActions && day.isCurrentMonth && !day.isToday ? 'hover:bg-dark-cardHover' : ''}
-                    `}
-                  >
-                    <span className="text-sm">{day.day}</span>
-                    {hasActions && (
-                      <div className="flex flex-wrap justify-center mt-1 gap-0.5">
-                        {allDone ? (
-                          <span className="text-xs text-accent-green font-bold">&#10003; {completedActions.length}</span>
-                        ) : pendingActions.length <= 3 ? (
-                          pendingActions.map((_, i) => (
-                            <div key={i} className={`w-2 h-2 rounded-full ${isPast ? 'bg-accent-red' : 'bg-accent-blue'}`} />
-                          ))
-                        ) : (
-                          <span className={`text-xs font-bold ${isPast ? 'text-accent-red' : 'text-accent-blue'}`}>
-                            {pendingActions.length}
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </button>
-                )
-              })}
-            </div>
-
-            {/* Legend */}
-            <div className="mt-4 flex items-center gap-6 text-xs text-txt-muted">
-              <div className="flex items-center gap-1.5">
-                <div className="w-2.5 h-2.5 rounded-full bg-accent-red" /> Scadute
-              </div>
-              <div className="flex items-center gap-1.5">
-                <div className="w-2.5 h-2.5 rounded-full bg-accent-blue" /> Pianificate
-              </div>
-              <div className="flex items-center gap-1.5">
-                <span className="text-accent-green font-bold">&#10003;</span> Completate
-              </div>
-              <div className="flex items-center gap-1.5">
-                <div className="w-2.5 h-2.5 ring-2 ring-accent-teal rounded-full" /> Oggi
-              </div>
-            </div>
-
-            {/* Selected day detail */}
-            {selectedDayActions && (
-              <div className="mt-4 border-t border-dark-border pt-4">
-                <div className="flex items-center justify-between mb-3">
-                  <p className="text-sm font-semibold text-txt-primary">
-                    {new Date(selectedDay + 'T00:00:00').toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}
-                    <span className="text-txt-muted ml-2 font-normal">({selectedDayActions.length} azioni)</span>
-                  </p>
-                  {selectedDay < todayStr && selectedDayActions.some(a => !a.completed_at) && (
-                    <span className="text-xs bg-accent-red/15 text-accent-red px-2 py-1 rounded font-medium">
-                      Azioni scadute — vanno completate o ripianificate
-                    </span>
-                  )}
-                </div>
-                <div className="space-y-2 max-h-[300px] overflow-y-auto">
-                  {selectedDayActions.map((a) => (
-                    <div
-                      key={a.id}
-                      onClick={() => navigate(`/customers/${a.customer_id}`)}
-                      className={`flex items-center justify-between rounded-lg px-4 py-3 cursor-pointer transition-colors border ${
-                        a.completed_at
-                          ? 'bg-accent-green/5 border-accent-green/20 opacity-80'
-                          : 'bg-dark-card border-dark-border hover:bg-dark-cardHover hover:border-accent-teal/30'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3 min-w-0 flex-wrap">
-                        <span className={`${STATUS_BADGE[a.action_type] || STATUS_BADGE.first_contact} sc-badge shrink-0`}>
-                          {ACTION_LABELS[a.action_type] || a.action_type}
-                        </span>
-                        <span className={`text-sm font-medium truncate ${a.completed_at ? 'text-txt-muted line-through' : 'text-txt-primary'}`}>
-                          {a.customer_name}
-                        </span>
-                        <AgentBadges agents={a.agents} className="shrink-0 hidden sm:inline-flex" />
-                        {a.outcome && (
-                          <span className="text-xs text-txt-muted">— {OUTCOME_LABELS[a.outcome] || a.outcome}</span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-3 shrink-0">
-                        {a.total_overdue > 0 && !a.completed_at && (
-                          <span className="text-sm font-bold text-accent-red">{formatCurrency(a.total_overdue)}</span>
-                        )}
-                        {a.phone && !a.completed_at && (
-                          <a href={`https://wa.me/${a.phone.replace(/[^+\d]/g, '')}`}
-                            target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()}
-                            className="w-6 h-6 bg-accent-green text-dark-bg rounded-full text-xs flex items-center justify-center hover:brightness-110 font-bold"
-                            title="WhatsApp">W</a>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </>
-        )}
-      </div>
 
       {/* ── TABS: CONTATTATI / INCASSATI ── */}
       <div className="sc-card">

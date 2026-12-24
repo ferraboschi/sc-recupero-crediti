@@ -186,6 +186,11 @@ def _void_invoice(session, inv, reason: str, sdi_state: str = None) -> bool:
             "sdi_state": sdi_state or inv.sdi_state, "reason": reason,
         },
     ))
+    if inv.payment_pending == "revolut":
+        # Soldi arrivati dal link per un documento che non esiste più: la
+        # riga «da registrare» passa a «da verificare», decide una persona.
+        from backend.engine import online_payments
+        online_payments.on_voided(session, inv)
     inv.status = "void"
     inv.amount_due = 0
     inv.days_overdue = 0
@@ -229,6 +234,27 @@ def _fp_number_phrase_sync(number: str) -> str:
     import re as _re
     m = _re.search(r"\d{6,}", number or "")
     return m.group(0) if m else (number or "").strip()
+
+
+def _flag_reopened_after_payment(session, inv) -> None:
+    """Una fattura già data per pagata che FatturaPro RIAPRE, dopo un assegno
+    o un pagamento online registrati qui: il sync non decide nulla (regola
+    owner) ma lo SEGNALA con nota sulla riga, log e allerta.
+
+    - assegno: nei fatti è un sospetto insoluto, l'operatore conferma con «Insoluto»;
+    - pagamento online: i soldi sono su Revolut, è FatturaPro da guardare."""
+    if inv.payment_pending_at is None or inv.payment_pending:
+        return
+    from backend.engine import online_payments
+    online = online_payments.has_online_payment(session, inv.id)
+    inv.bounced_note = online_payments.REOPEN_NOTE if online else (
+        "Riaperta su FatturaPro dopo pagamento con assegno: verificare insoluto"
+    )
+    session.add(ActivityLog(
+        action="online_riaperta" if online else "assegno_sospetto_insoluto", entity_type="invoice",
+        entity_id=inv.id,
+        details={"invoice_number": inv.invoice_number, "customer_id": inv.customer_id},
+    ))
 
 
 def _reactivate_invoice(inv, sdi_state: str) -> None:
@@ -1125,21 +1151,7 @@ def _sync_invoices_task() -> dict:
                             # contare per sempre nel recuperato.
                             existing.paid_at = None
                             existing.amount_due_at_paid = None
-                            if existing.payment_pending_at is not None and not existing.payment_pending:
-                                # Era stata pagata con ASSEGNO (poi confermata pagata) e
-                                # FatturaPro la RIAPRE: nei fatti è un sospetto insoluto.
-                                # Il sync NON marca l'insoluto (decisione dell'operatore,
-                                # regola owner) ma lo SEGNALA: nota sulla riga + log +
-                                # alert; l'operatore conferma con "Insoluto".
-                                existing.bounced_note = (
-                                    "Riaperta su FatturaPro dopo pagamento con assegno: verificare insoluto"
-                                )
-                                session.add(ActivityLog(
-                                    action="assegno_sospetto_insoluto", entity_type="invoice",
-                                    entity_id=existing.id,
-                                    details={"invoice_number": existing.invoice_number,
-                                             "customer_id": existing.customer_id},
-                                ))
+                            _flag_reopened_after_payment(session, existing)
                         existing.updated_at = datetime.utcnow()
                         updated += 1
                     else:

@@ -31,7 +31,7 @@ STAGE_LABELS = {
     "first": "1 sollecito fatto",
     "second": "2+ solleciti fatti",
     "lawyer": "Consegnata all'avvocato",
-    "in_incasso": "In incasso (assegno)",
+    "in_incasso": "In incasso (assegno o online)",
     "insoluto": "Assegno insoluto",
     "sospetto": "Riaperta dopo assegno: verificare",
 }

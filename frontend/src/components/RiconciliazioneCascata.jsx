@@ -334,7 +334,7 @@ function Cascata({ recon, loading, error, onRetry, formatCurrency }) {
                 <div className="min-w-0">
                   <p className="text-sm font-semibold text-accent-teal">{rec.in_incasso_assegni.label || 'In incasso da assegni'}</p>
                   <p className="text-xs text-txt-muted">
-                    {rec.in_incasso_assegni.fatture} fatture · assegni in mano, non ancora cassa
+                    {rec.in_incasso_assegni.fatture} fatture · assegni in mano o pagamenti online non ancora chiusi su FatturaPro
                   </p>
                 </div>
                 <p className="text-base font-bold text-accent-teal whitespace-nowrap tabular-nums">

@@ -5,6 +5,7 @@ import { API_BASE as API } from '../utils/api'
 import AgentBadges from '../components/AgentBadges'
 import ReminderEmailPanel from '../components/ReminderEmailPanel'
 import FollowupEmailPanel from '../components/FollowupEmailPanel'
+import RevolutConnection from '../components/RevolutConnection'
 
 function StatusBadge({ status }) {
   const colors = {
@@ -546,6 +547,9 @@ export default function System() {
       </div>
 
       {/* Promemoria email pre-scadenza */}
+      {/* Link di pagamento: chiave Revolut e interruttori (tutto spento senza chiave) */}
+      <RevolutConnection />
+
       <ReminderEmailPanel />
 
       {/* Secondo avviso email: fattura scaduta da 7 giorni e non saldata */}

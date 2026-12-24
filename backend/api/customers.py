@@ -16,7 +16,9 @@ from backend.database import (
 from backend.engine.cases import get_open_case, contact_count, business_day_start, _has_unlinked_contacts, SOLLECITO_CHANNELS
 from backend.engine.action_invoices import per_invoice_sollecito_stats, per_invoice_history
 from backend.engine.overdue import is_suspect_bounce
+from backend.engine.online_payments import links_enabled, paid_online
 from backend.engine.stages import build_stage_groups, STAGE_LABELS
+from backend.engine.steps import customer_steps
 
 from backend.engine.verify import verify_invoice_customer
 from backend.engine.normalizer import normalize_ragione_sociale, name_similarity_score
@@ -845,6 +847,7 @@ def get_customer_detail(
                 "bounced_note": inv.bounced_note,
                 "in_incasso": bool(inv.payment_pending) and inv.bounced_at is None and inv.status != "paid",
                 "suspect_bounce": is_suspect_bounce(inv),
+                "paid_online": paid_online(inv),
                 "pending_overdue": bool(
                     inv.payment_pending and inv.bounced_at is None and inv.status != "paid"
                     and inv.payment_pending_expected and inv.payment_pending_expected < date.today()
@@ -976,6 +979,8 @@ def get_customer_detail(
             "phone": customer.phone,
             "phones": customer.phones_json or [],
             "email": customer.email,
+            # Link di pagamento accesi: la scheda li mette nei testi copiati.
+            "payment_links": links_enabled(session),
             "excluded": customer.excluded,
             # Se valorizzato, questa scheda è stata FUSA in un'altra: la UI
             # reindirizza alla sopravvissuta invece di mostrare un profilo vuoto.
@@ -1018,6 +1023,9 @@ def get_customer_detail(
             "stage_groups": stage_info["groups"],
             "client_actions": stage_info["client_actions"],
             "pending_actions": stage_info["pending"],
+            # Passi in calendario, ognuno con le SUE fatture e con ciò che era
+            # stato fatto prima (engine/steps).
+            "steps": customer_steps(session, customer),
             # Intestazioni accettate (bonifica durevole): il tratto d'identità
             # che rende verdi le fatture con quella grafia, presenti e future.
             "accepted_names": [
@@ -2124,6 +2132,8 @@ def apply_fatturapro_fixes(customer_id: int, body: FpApplyBody, session: Session
             pl.status = "open"
             pl.paid_at = None
             pl.amount_due_at_paid = None
+            from backend.api.sync import _flag_reopened_after_payment
+            _flag_reopened_after_payment(session, pl)
             pl.amount_due = float(fp.get("balance") or 0)
             pl.updated_at = now
         elif fx.fix == "reactivate" and pl is not None and fp is not None:

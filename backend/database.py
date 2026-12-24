@@ -164,7 +164,7 @@ class Invoice(Base):
     # MAI dall'importatore. Non azzera amount_due, non scrive su FatturaPro.
     # In incasso = payment_pending valorizzato E bounced_at NULL: esce dal
     # LAVORABILE (stop solleciti) ma resta nell'UNIVERSO in un bucket dedicato.
-    payment_pending = Column(String, nullable=True)          # 'assegno'
+    payment_pending = Column(String, nullable=True)          # 'assegno' / 'revolut'
     payment_pending_at = Column(DateTime, nullable=True)     # registrazione
     payment_pending_expected = Column(Date, nullable=True)   # incasso previsto
     payment_pending_note = Column(Text, nullable=True)
@@ -420,6 +420,95 @@ class InvoiceFollowupEmail(Base):
     group_key = Column(String, nullable=True, index=True)        # uguale per le fatture della stessa email
     idempotency_key = Column(String, nullable=True)              # chiave usata verso Resend nell'ultimo tentativo
     key_first_used_at = Column(DateTime, nullable=True)          # primo uso di quella chiave (Resend la ricorda 24 ore da lì)
+
+
+class RevolutAccount(Base):
+    """Il conto Esercente di Revolut (una sola riga, id=1). Chiave API e
+    segreto del webhook sono cifrati (engine/secret_box.py).
+
+    Tabella NUOVA (create_all); la RLS la copre perché derivata dai modelli."""
+    __tablename__ = "revolut_account"
+
+    id = Column(Integer, primary_key=True, autoincrement=False)
+    api_key_enc = Column(Text, nullable=True)
+    webhook_id = Column(String, nullable=True)
+    webhook_secret_enc = Column(Text, nullable=True)
+    status = Column(String, nullable=False, default="collegato")   # collegato / serve_chiave
+    message = Column(Text, nullable=True)
+    links_on = Column(Boolean, nullable=False, default=False)       # link nei testi copiati
+    emails_on = Column(Boolean, nullable=False, default=False)      # link nelle email automatiche
+    # «pk_…», non è un segreto: accende «Paga dalla banca» nella pagina del cliente.
+    public_key = Column(String, nullable=True)
+    # La prova da 1 € fatta da Sistema: {"order_id", "url", "state", "method", ...}
+    trial = Column(JSON(none_as_null=True), nullable=True)
+    connected_by = Column(String, nullable=True)
+    connected_at = Column(DateTime, nullable=True)
+    last_ok_at = Column(DateTime, nullable=True)
+
+
+class PaymentLink(Base):
+    """Il link di pagamento di UN sollecito: porta alla nostra pagina
+    (/p/<code>), che ricontrolla le fatture a ogni apertura."""
+    __tablename__ = "payment_links"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    code = Column(String, nullable=False, unique=True)
+    customer_id = Column(Integer, ForeignKey("customers.id"), nullable=False, index=True)
+    invoice_ids = Column(JSON, nullable=False)
+    channel = Column(String, nullable=True)           # whatsapp / email / automatica
+    origin = Column(String, nullable=True, index=True)  # email automatica: la sua chiave (un ritento riusa il link)
+    created_by = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    shared_at = Column(DateTime, nullable=True)       # testo copiato e sollecito registrato
+    first_opened_at = Column(DateTime, nullable=True)
+    last_opened_at = Column(DateTime, nullable=True)
+    opens = Column(Integer, nullable=False, default=0)
+
+
+class PaymentOrder(Base):
+    """Un ordine su Revolut: nasce quando il cliente preme «Paga», con gli
+    importi di quel momento. ``invoices``: [{"id", "number", "cents"}]."""
+    __tablename__ = "payment_orders"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    link_id = Column(Integer, ForeignKey("payment_links.id"), nullable=False, index=True)
+    customer_id = Column(Integer, ForeignKey("customers.id"), nullable=False, index=True)
+    revolut_id = Column(String, nullable=False, unique=True)
+    checkout_url = Column(Text, nullable=True)
+    amount_cents = Column(Integer, nullable=False)
+    currency = Column(String, nullable=False, default="EUR")
+    invoices = Column(JSON, nullable=False)
+    state = Column(String, nullable=False, default="pending")   # stati di Revolut
+    method = Column(String, nullable=True)                      # banca / carta
+    fee_cents = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    checked_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    applied_at = Column(DateTime, nullable=True)                # fatture messe in incasso
+    notified_at = Column(DateTime, nullable=True)
+
+
+class OnlineReceipt(Base):
+    """Un incasso arrivato dal link di pagamento, da registrare a mano su
+    FatturaPro: una riga per fattura.
+
+    da_registrare → fatta (il sync vede la fattura chiusa, o lo dice una
+    persona); da_verificare quando serve una decisione; rimborsata."""
+    __tablename__ = "online_receipts"
+    __table_args__ = (Index("uq_online_receipt", "order_id", "invoice_id", unique=True),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    order_id = Column(Integer, ForeignKey("payment_orders.id"), nullable=False)
+    invoice_id = Column(Integer, ForeignKey("invoices.id"), nullable=False, index=True)
+    invoice_number = Column(String, nullable=False)
+    amount_cents = Column(Integer, nullable=False)
+    paid_on = Column(Date, nullable=False)
+    status = Column(String, nullable=False, default="da_registrare")
+    message = Column(Text, nullable=True)
+    decided_by = Column(String, nullable=True)
+    decided_at = Column(DateTime, nullable=True)
+    done_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
 class SyncState(Base):

@@ -34,6 +34,16 @@ def fmt_date_pdf(d) -> str:
     return d.strftime("%d/%m/%Y") if d else "-"
 
 
+_NUMBER_SUFFIX_RE = re.compile(r"\s*-\s*(fattura|nota di credito|nota di debito)\s*$", re.IGNORECASE)
+
+
+def invoice_label(invoice_number) -> str:
+    """Numero come lo legge il cliente: FatturaPro accoda « - Fattura» al
+    numero («2026/00001804/SAK - Fattura»); nell'email e nella causale resta
+    solo «2026/00001804/SAK»."""
+    return _NUMBER_SUFFIX_RE.sub("", str(invoice_number or "")).strip() or str(invoice_number or "")
+
+
 def italian_today(now_utc: Optional[datetime] = None) -> date:
     """Giorno di calendario italiano (il server gira in UTC)."""
     now = now_utc or datetime.now(timezone.utc)
