@@ -42,10 +42,14 @@ app.add_middleware(
 async def _payment_host_only_pays(request, call_next):
     """L'indirizzo dei link di pagamento (paga.…) mostra solo la pagina del
     cliente e riceve gli avvisi di Revolut: niente API né ingresso della
-    piattaforma a chi ne accorcia l'indirizzo."""
+    piattaforma a chi ne accorcia l'indirizzo.
+
+    Fa eccezione il solo `/health`: Render controlla che il servizio sia vivo
+    usando proprio questo indirizzo, e se riceve 404 non pubblica più nulla.
+    Risponde {"status": "ok"} e nient'altro."""
     host = (request.headers.get("host") or "").lower()
     path = request.url.path
-    if host.startswith("paga.") and (".." in path or not path.startswith(("/p/", "/api/revolut/webhook"))):
+    if host.startswith("paga.") and path != "/health" and (".." in path or not path.startswith(("/p/", "/api/revolut/webhook"))):
         return PlainTextResponse("Pagina non trovata", status_code=404)
     return await call_next(request)
 

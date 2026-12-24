@@ -383,6 +383,15 @@ class TestPage:
         assert client.get("/p/../api/payments/status", headers=host).status_code == 404
         assert client.post("/api/revolut/webhook", content=b"{}", headers=host).status_code == 401, "gli avvisi passano, se firmati"
 
+    def test_payment_address_answers_the_host_health_check(self, client):
+        # Render chiama /health con l'indirizzo dei link (porta compresa): un 404 ferma ogni pubblicazione.
+        for host in ({"Host": "paga.example.test"}, {"Host": "paga.example.test:10000"}):
+            r = client.get("/health", headers=host)
+            assert r.status_code == 200 and r.json() == {"status": "ok"}
+            assert client.get("/api/health", headers=host).status_code == 404
+            assert client.get("/health/", headers=host).status_code == 404
+            assert client.get("/health/../api/payments/status", headers=host).status_code == 404
+
 
 # ── La banca per prima ────────────────────────────────────────────────
 
