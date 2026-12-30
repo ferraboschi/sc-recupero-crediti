@@ -28,6 +28,10 @@ query Incassi($q: String!, $first: Int!, $after: String) {
       name
       test
       tags
+      createdAt
+      cancelledAt
+      displayFinancialStatus
+      totalOutstandingSet { shopMoney { amount currencyCode } }
       transactions(first: %d) {
         gateway kind status test processedAt
         amountSet { shopMoney { amount currencyCode } }

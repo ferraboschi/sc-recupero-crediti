@@ -467,3 +467,37 @@ def test_a_month_older_than_the_ssa_window_is_declared_not_shown_as_zero():
     # Il mese precedente, al giro del 5 e fino a fine finestra, si legge sempre.
     assert corr.load_stores("2026-11", cfg, Reader, today=date(2026, 12, 18))["ssa"] == {"orders": []}
     assert corr.load_stores("2026-12", cfg, Reader, today=date(2027, 1, 12))["ssa"] == {"orders": []}
+
+
+def _waiting(name, created, owed, status="PENDING", tags=(), cancelled=None):
+    return {**order(name, tags=tags), "createdAt": created, "cancelledAt": cancelled, "displayFinancialStatus": status,
+            "totalOutstandingSet": {"shopMoney": {"amount": str(owed), "currencyCode": "EUR"}}}
+
+
+def test_unpaid_course_orders_are_listed_apart_and_never_counted():
+    orders = [
+        _waiting("SSA9001", "2026-12-23T09:43:50Z", "150.0"),
+        _waiting("SSA9002", "2026-11-30T22:30:00Z", "150.0"),                 # creato a novembre (ora italiana)
+        _waiting("SSA9003", "2026-11-30T23:30:00Z", "90.0"),                  # 1 dicembre in Italia
+        _waiting("SSA9004", "2026-12-10T10:00:00Z", "300.0", tags=["B2B"]),   # vendita con fattura
+        _waiting("SSA9005", "2026-12-11T10:00:00Z", "300.0", cancelled="2026-12-12T10:00:00Z"),
+        _waiting("SSA9006", "2026-12-12T10:00:00Z", "0.0", status="PAID"),
+        order("SSA9007", tx(PP, "2026-12-26T09:50:03Z", "590.0")),            # ordine letto senza i campi nuovi
+    ]
+    got = corr.tally_store(orders, "ssa", 2026, 12)
+    assert [(p["order"], p["day"], p["amount"]) for p in got["pending"]] == [
+        ("SSA9003", "2026-12-01", 90.0), ("SSA9001", "2026-12-23", 150.0)]
+    assert got["days"] == {26: {"paypal_ssa": corr.Decimal("590.00")}}
+    # Sul negozio del sake gli ordini in attesa sono vendite con fattura: non si elencano.
+    assert corr.tally_store(orders, "sake", 2026, 12)["pending"] == []
+    report = corr.build_report("2026-12", {"ssa": {"orders": orders}, "sake": {"orders": []}})
+    assert [p["order"] for p in report["pending"]] == ["SSA9003", "SSA9001"]
+    assert report["corr_corsi"] == 590.0 and report["info"] == []
+    # Il file e l'email dell'amministrazione non cambiano: l'elenco è solo a video.
+    assert "SSA9001" not in corr.compose_email(report)["text"]
+
+
+def test_the_reader_asks_for_what_the_waiting_list_needs():
+    from backend.connectors import shopify_transactions as st
+    for field in ("createdAt", "cancelledAt", "displayFinancialStatus", "totalOutstandingSet"):
+        assert field in st.QUERY

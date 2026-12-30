@@ -16,6 +16,16 @@ const fmt = (v) => {
 const eur = (v) => (v === null || v === undefined || Math.abs(v) < 0.005 ? '' : fmt(v))
 const eurTotal = (v) => fmt(v ?? 0)
 
+// Solo a video: «Shopify» da solo sembra «tutto il negozio», mentre la colonna
+// tiene i soli pagamenti con carta (Shopify Payments); PayPal, Scalapay e
+// Satispay hanno la loro. Nel file Excel le intestazioni restano quelle del
+// foglio dell'amministrazione.
+const SCREEN_LABELS = { shopify: 'Carte (Shopify Payments)', shopify_ssa: 'Carte SSA (Shopify Payments)' }
+const SCREEN_HINTS = {
+  shopify: 'Solo i pagamenti con carta. PayPal, Stripe e Satispay stanno nella loro colonna.',
+  shopify_ssa: 'Solo i pagamenti con carta dei corsi. PayPal SSA, Scalapay SSA e Satispay SSA stanno nella loro colonna.',
+}
+
 export default function Corrispettivi() {
   const [month, setMonth] = useState('')
   const [status, setStatus] = useState(null)
@@ -109,7 +119,8 @@ export default function Corrispettivi() {
         <h2 className="text-base font-bold text-txt-primary">Corrispettivi</h2>
         <p className="text-xs text-txt-muted mt-0.5">
           Incassi degli ordini Shopify senza tag B2B/B2D, per circuito di pagamento, nel giorno dell'incasso.
-          Le vendite con fattura sono escluse; i rimborsi sono in negativo.
+          Le vendite con fattura sono escluse; i rimborsi sono in negativo. Ogni circuito ha la sua colonna: un ordine
+          pagato con PayPal sta in «Paypal», non in «Carte». Il prospetto si rilegge da Shopify a ogni «Genera».
         </p>
       </div>
 
@@ -203,11 +214,10 @@ export default function Corrispettivi() {
                     {report.columns.map((c) => (
                       <th
                         key={c.key}
-                        title={c.detail}
-                        title={c.status === 'ok' ? undefined : c.detail}
+                        title={c.status === 'ok' ? SCREEN_HINTS[c.key] : c.detail}
                         className={`whitespace-nowrap px-3 py-2 text-right font-semibold ${c.status === 'ok' ? 'text-txt-label' : 'text-txt-muted'}`}
                       >
-                        {c.label}{c.status === 'ok' ? '' : ' —'}
+                        {SCREEN_LABELS[c.key] || c.label}{c.status === 'ok' ? '' : ' —'}
                       </th>
                     ))}
                     <th className="px-3 py-2 text-right font-semibold text-txt-label">Totale</th>
@@ -251,6 +261,24 @@ export default function Corrispettivi() {
               </table>
             </div>
           </div>
+
+          {report.pending?.length > 0 && (
+            <div className="sc-card">
+              <div className="sc-card-body space-y-1">
+                <p className="text-xs font-semibold text-txt-primary">
+                  {report.pending.length === 1
+                    ? '1 ordine in attesa di pagamento, non contato'
+                    : `${report.pending.length} ordini in attesa di pagamento, non contati`}
+                </p>
+                {report.pending.map((p) => (
+                  <p key={`${p.store}-${p.order}`} className="text-xs text-txt-secondary">
+                    {p.store} · {p.order} del {p.day.split('-').reverse().join('/')} · {eurTotal(p.amount)} €
+                  </p>
+                ))}
+                <p className="text-xs text-txt-muted">Entrano nel prospetto il giorno in cui vengono incassati, nella colonna del circuito usato.</p>
+              </div>
+            </div>
+          )}
 
           {report.info.length > 0 && (
             <div className="sc-card">
