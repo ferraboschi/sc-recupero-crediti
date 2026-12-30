@@ -261,7 +261,8 @@ def tally_store(orders: List[dict], store: str, year: int, month: int, tz_name: 
         if store in PENDING_LISTED_STORES and not tags & EXCLUDED_ORDER_TAGS and not order.get("cancelledAt") \
                 and str(order.get("displayFinancialStatus") or "").upper() in PENDING_STATUSES:
             created = _local_day(order.get("createdAt"), tz)
-            owed = _amount((((order.get("totalOutstandingSet") or {}).get("shopMoney")) or {}).get("amount"))
+            money = ((order.get("totalOutstandingSet") or {}).get("shopMoney")) or {}
+            owed = _amount(money.get("amount")) if money.get("currencyCode") == "EUR" else None
             if created is not None and (created.year, created.month) == (year, month) and owed is not None and owed > ZERO:
                 pending.append({"store": STORE_LABELS[store], "order": order.get("name") or "?",
                                 "day": created.isoformat(), "amount": float(owed.quantize(CENT, rounding=ROUND_HALF_UP))})

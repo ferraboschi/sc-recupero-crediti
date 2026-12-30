@@ -275,7 +275,7 @@ export default function Corrispettivi() {
                     {p.store} · {p.order} del {p.day.split('-').reverse().join('/')} · {eurTotal(p.amount)} €
                   </p>
                 ))}
-                <p className="text-xs text-txt-muted">Entrano nel prospetto il giorno in cui vengono incassati, nella colonna del circuito usato.</p>
+                <p className="text-xs text-txt-muted">Entrano nel prospetto il giorno in cui vengono incassati, nella colonna del circuito usato. Se sono pagati con bonifico o segnati pagati a mano, finiscono in «Da verificare».</p>
               </div>
             </div>
           )}
