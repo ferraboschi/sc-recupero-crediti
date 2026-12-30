@@ -15,6 +15,11 @@ LE REGOLE (decise dall'owner il 18/12/2026, verificate sul foglio di marzo
   NON entra nei totali e NON sparisce: finisce nell'elenco «Da verificare».
 - Una fonte non collegata o non leggibile resta VUOTA e dichiarata tale: mai
   uno zero che sembra un dato.
+- Un ordine NON ancora pagato non è un incasso e non entra nei totali. Sul
+  negozio dei corsi lo si ELENCA a parte («in attesa di pagamento»), perché
+  chi cerca quell'ordine nel prospetto veda subito perché non c'è. Sul negozio
+  del sake no: lì gli ordini in attesa sono quasi tutti vendite con fattura,
+  e l'elenco non direbbe nulla.
 - «cassa» (contanti) è una colonna A MANO per natura (stato «manual»): resta
   vuota e lo dice, ma non rende «incompleto» il prospetto — altrimenti
   l'avviso scatterebbe ogni mese e non direbbe più nulla.
@@ -59,6 +64,8 @@ STORE_GATEWAYS: Dict[str, Dict[str, str]] = {
 STORE_LABELS = {"sake": "Shopify Sake Company", "ssa": "Shopify SSA"}
 EXCLUDED_ORDER_TAGS = {"b2b", "b2d"}
 NOT_A_TAKING = {"gift_card"}                 # buono regalo usato come pagamento
+PENDING_LISTED_STORES = {"ssa"}               # dove gli ordini in attesa si elencano
+PENDING_STATUSES = {"PENDING", "AUTHORIZED", "PARTIALLY_PAID"}
 MONEY_IN = {"SALE", "CAPTURE"}
 MONEY_OUT = {"REFUND"}
 MONTHS_IT = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre",
@@ -222,13 +229,16 @@ def tally_sumup(items: List[dict], year: int, month: int, tz_name: str = "Europe
 
 def tally_store(orders: List[dict], store: str, year: int, month: int, tz_name: str = "Europe/Rome") -> dict:
     """Gli incassi di UN negozio nel mese: {days: {giorno: {colonna: Decimal}},
-    review: [...], gift_cards: Decimal, excluded_tagged: n}. Puro."""
+    review: [...], gift_cards: Decimal, excluded_tagged: n, pending: [...]}.
+    Puro. `pending` = ordini creati nel mese e non ancora pagati (solo dove
+    PENDING_LISTED_STORES lo prevede): fuori dai totali, solo elencati."""
     tz = ZoneInfo(tz_name)
     mapping = STORE_GATEWAYS[store]
     days: Dict[int, Dict[str, Decimal]] = {}
     review: List[dict] = []
     gift = ZERO
     excluded = 0
+    pending: List[dict] = []
 
     def to_review(order, tx, day, amount, why):
         review.append({
@@ -248,6 +258,14 @@ def tally_store(orders: List[dict], store: str, year: int, month: int, tz_name: 
                            "amount": None, "why": "ordine con troppe transazioni: da contare a mano"})
             continue
         tags = {str(t).strip().lower() for t in (order.get("tags") or [])}
+        if store in PENDING_LISTED_STORES and not tags & EXCLUDED_ORDER_TAGS and not order.get("cancelledAt") \
+                and str(order.get("displayFinancialStatus") or "").upper() in PENDING_STATUSES:
+            created = _local_day(order.get("createdAt"), tz)
+            money = ((order.get("totalOutstandingSet") or {}).get("shopMoney")) or {}
+            owed = _amount(money.get("amount")) if money.get("currencyCode") == "EUR" else None
+            if created is not None and (created.year, created.month) == (year, month) and owed is not None and owed > ZERO:
+                pending.append({"store": STORE_LABELS[store], "order": order.get("name") or "?",
+                                "day": created.isoformat(), "amount": float(owed.quantize(CENT, rounding=ROUND_HALF_UP))})
         relevant = []
         for tx in txs:
             if tx.get("test") or (tx.get("status") or "").upper() != "SUCCESS":
@@ -291,7 +309,8 @@ def tally_store(orders: List[dict], store: str, year: int, month: int, tz_name: 
         for column in cell:
             cell[column] = cell[column].quantize(CENT, rounding=ROUND_HALF_UP)
     review.sort(key=lambda r: (r["day"] or "", r["order"]))
-    return {"days": days, "review": review, "gift_cards": gift, "excluded_tagged": excluded}
+    pending.sort(key=lambda r: (r["day"], r["order"]))
+    return {"days": days, "review": review, "gift_cards": gift, "excluded_tagged": excluded, "pending": pending}
 
 
 def build_report(month: str, stores: Dict[str, dict], tz_name: str = "Europe/Rome",
@@ -309,6 +328,7 @@ def build_report(month: str, stores: Dict[str, dict], tz_name: str = "Europe/Rom
     sources: Dict[str, dict] = {}
     review: List[dict] = []
     info: List[str] = []
+    pending: List[dict] = []
 
     for store in ("sake", "ssa"):
         state = stores.get(store) or {"missing": True}
@@ -323,6 +343,7 @@ def build_report(month: str, stores: Dict[str, dict], tz_name: str = "Europe/Rom
                 for column, amount in values.items():
                     cells[day][column] = cells[day].get(column, ZERO) + amount
             review.extend(got["review"])
+            pending.extend(got["pending"])
             if got["gift_cards"]:
                 info.append(f"{STORE_LABELS[store]}: {_eur(got['gift_cards'])} pagati con buoni regalo, non contati.")
             if got["excluded_tagged"]:
@@ -382,7 +403,7 @@ def build_report(month: str, stores: Dict[str, dict], tz_name: str = "Europe/Rom
         "total": float(sake + corsi), "corr_sake": float(sake), "corr_corsi": float(corsi),
         "complete": all(s["status"] in ("ok", "manual") for s in sources.values()),
         "missing": [lab for k, lab, _ in COLUMNS if sources[k]["status"] not in ("ok", "manual")],
-        "review": review, "info": info,
+        "review": review, "info": info, "pending": pending,
         "generated_at": stamp.astimezone(ZoneInfo(tz_name)).strftime("%d/%m/%Y %H:%M"),
     }
 
