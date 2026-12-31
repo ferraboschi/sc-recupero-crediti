@@ -473,7 +473,9 @@ def test_the_step_records_its_outcome_and_never_raises(monkeypatch, test_db_sess
 def test_days_overdue_are_right_as_soon_as_the_invoice_enters(monkeypatch, test_db_session):
     s = test_db_session
     past = (date.today() - timedelta(days=4)).isoformat()
-    _run(monkeypatch, s, _FakeOdoo([_move(1, due=past)], partners=[{"id": 7, "name": "Izakaya Prova SRL", "vat": VALID_PIVA}]))
+    move = _move(1, due=past)
+    move["invoice_date"] = (date.today() - timedelta(days=34)).isoformat()
+    _run(monkeypatch, s, _FakeOdoo([move], partners=[{"id": 7, "name": "Izakaya Prova SRL", "vat": VALID_PIVA}]))
     assert _odoo_rows(s)[0].days_overdue == 4
 
 
