@@ -6,10 +6,10 @@ import pytest
 
 from backend.api import sync as sync_mod
 from backend.api import sync_odoo
-from backend.api.sync_odoo import GONE_STREAK, apply_snapshot, fetch_snapshot, fill_contacts, sdi_state_from_odoo
+from backend.api.sync_odoo import GONE_STREAK, apply_snapshot, fetch_snapshot, sdi_state_from_odoo
 from backend.connectors.odoo import OdooConnector, OdooError
 from backend.database import Customer, Invoice, SyncState
-from backend.engine.odoo_gate import odoo_read_status, odoo_unverified
+from backend.engine.odoo_gate import odoo_read_status, odoo_unconfirmed, odoo_unverified
 from backend.engine.reminder_email import overdue_invoices, skip_reason
 
 VALID_PIVA = "IT00743110157"      # checksum valido, azienda inventata
@@ -178,21 +178,86 @@ def test_existing_invoice_rejected_by_sdi_is_voided_and_comes_back_when_delivere
     assert (inv.status, inv.amount_due, out["reactivated"]) == ("open", 100.0, 1)
 
 
-def test_contacts_are_filled_only_on_the_same_valid_vat(test_db_session):
+def test_odoo_never_changes_a_customer_contact(test_db_session):
+    """Telefono ed email restano quelli di Recupero: un'email presa da Odoo
+    farebbe partire anche i promemoria delle fatture di FatturaPro."""
     s = test_db_session
-    same = Customer(ragione_sociale="Izakaya Prova SRL", partita_iva="00743110157")
-    other = Customer(ragione_sociale="Izakaya Prova", partita_iva=None)
-    s.add_all([same, other])
+    c = Customer(ragione_sociale="Izakaya Prova SRL", partita_iva="00743110157")
+    s.add(c)
     s.flush()
-    snap = _snap([_move(1, name="A"), _move(2, name="B")])
-    apply_snapshot(s, snap)
-    s.flush()
+    apply_snapshot(s, _snap([_move(1)]))
+    s.commit()
+    _odoo_rows(s)[0].customer_id = c.id
+    s.commit()
+    apply_snapshot(s, _snap([_move(1)]))
+    s.commit()
+    assert (c.phone, c.email) == (None, None)
+
+
+def test_out_of_list_but_open_is_refreshed_with_todays_amount(test_db_session):
+    s = test_db_session
+    apply_snapshot(s, _snap([_move(1)]))
+    s.commit()
+    (inv,) = _odoo_rows(s)
+    inv.missing_streak = 1
+    apply_snapshot(s, _snap([], others={1: _move(1, residual=40.0, due="2027-03-01")}))
+    s.commit()
+    assert (inv.status, inv.amount_due, inv.due_date, inv.missing_streak) == ("open", 40.0, date(2027, 3, 1), 0)
+
+
+def test_many_invoices_gone_at_once_is_a_connection_problem_not_a_fact(test_db_session):
+    s = test_db_session
+    apply_snapshot(s, _snap([_move(i, name=f"SAK/2027/{i:05d}") for i in range(1, 6)]))
+    s.commit()
+    for _ in range(GONE_STREAK + 1):
+        out = apply_snapshot(s, _snap([]))        # Odoo «completo» ma non restituisce più nulla
+        s.commit()
+    assert out["gone_guard"] == 5 and out["voided"] == 0
+    assert {(i.status, i.missing_streak or 0) for i in _odoo_rows(s)} == {("open", 0)}
+    # Una sola che sparisce davvero segue la regola delle due letture.
+    rest = [_move(i, name=f"SAK/2027/{i:05d}") for i in range(2, 6)]
+    for _ in range(GONE_STREAK):
+        out = apply_snapshot(s, _snap(rest))
+        s.commit()
+    assert [i.status for i in _odoo_rows(s)] == ["void", "open", "open", "open", "open"]
+
+
+def test_a_double_row_of_the_same_odoo_invoice_does_not_stay_open(test_db_session):
+    s = test_db_session
+    apply_snapshot(s, _snap([_move(1)]))
+    s.add(Invoice(invoice_number="SAK/2027/00001", amount=100, amount_due=100, source_platform="odoo", source_id="1", status="open"))
+    s.commit()
+    out = apply_snapshot(s, _snap([], others={1: _move(1, residual=0.0, pay="paid")}))
+    s.commit()
+    first, second = _odoo_rows(s)
+    assert (first.status, second.status, out["duplicates_voided"]) == ("paid", "void", 1)
+
+
+def test_an_unreadable_row_in_the_list_is_never_taken_for_gone(test_db_session):
+    s = test_db_session
+    apply_snapshot(s, _snap([_move(1)]))
+    s.commit()
+    broken = _move(1)
+    broken["amount_residual"] = None
+    for _ in range(GONE_STREAK + 1):
+        out = apply_snapshot(s, _snap([broken]))
+        s.commit()
+    (inv,) = _odoo_rows(s)
+    assert (inv.status, inv.missing_streak or 0, out["skipped_unreadable"]) == ("open", 0, 1)
+    # Riletta a parte ma senza un residuo leggibile: nessuna decisione.
+    for _ in range(GONE_STREAK + 1):
+        apply_snapshot(s, _snap([], others={1: broken}))
+        s.commit()
+    assert (inv.status, inv.missing_streak or 0) == ("open", 0)
+
+
+def test_only_a_single_plain_order_reference_is_shown(test_db_session):
+    s = test_db_session
+    apply_snapshot(s, _snap([_move(1, name="A", origin="S00042, S00043"), _move(2, name="B", origin="S00050")]))
+    s.commit()
     a, b = _odoo_rows(s)
-    a.customer_id, b.customer_id = same.id, other.id
-    s.flush()
-    assert fill_contacts(s, snap) == 1
-    assert (same.phone, same.email) == ("+39 02 000000", "conti@izakaya.example")
-    assert (other.phone, other.email) == (None, None)
+    assert (a.shopify_order_number, a.shopify_order_id) == (None, None)
+    assert (b.shopify_order_number, b.shopify_order_id) == ("S00050", "odoo:S00050")
 
 
 # ── Connettore ────────────────────────────────────────────────────────
@@ -202,6 +267,7 @@ class _Cfg:
     ODOO_DB = "prova"
     ODOO_API_KEY = "chiave-segreta-di-prova"
     ODOO_INVOICE_JOURNALS = "SAK"
+    ODOO_INVOICES_FROM = "2027-01-01"
     REMINDER_FOLLOWUP_MAX_SYNC_AGE_HOURS = "3"
 
 
@@ -293,12 +359,13 @@ def test_fetch_takes_the_oldest_open_instalment_and_rereads_what_left_the_list()
                {"move_id": [1, "x"], "date_maturity": "2027-02-28", "amount_residual": 50.0}],
         partners=[{"id": 7, "name": "Izakaya Prova SRL", "vat": VALID_PIVA, "phone": False, "email": False}],
     )
-    snap = fetch_snapshot(fake, ["SAK"], known_ids=[1, 2])
+    snap = fetch_snapshot(fake, ["SAK"], known_ids=[1, 2], since=date(2027, 1, 1))
     assert [m["id"] for m in snap["open"]] == [1] and list(snap["others"]) == [2]
     assert snap["due_by_move"] == {1: date(2027, 2, 28)} and snap["complete"] is True
     first = fake.asked[0][1]
     assert ["journal_id.code", "in", ["SAK"]] in first and ["state", "=", "posted"] in first
     assert ["move_type", "=", "out_invoice"] in first and ["amount_residual", ">", 0] in first
+    assert ["invoice_date", ">=", "2027-01-01"] in first          # le vecchie vivono su FatturaPro
     assert fake.asked[-2][2] == {"active_test": False}          # la scheda archiviata resta leggibile
 
 
@@ -328,6 +395,11 @@ def test_the_step_records_its_outcome_and_never_raises(monkeypatch, test_db_sess
     res = _run(monkeypatch, s, _FakeOdoo([_move(1)]), cfg=NoKey)
     assert (res["configured"], res["success"]) == (False, False)
 
+    for bad in (dict(ODOO_INVOICES_FROM="gennaio"), dict(ODOO_INVOICE_JOURNALS=" , ")):
+        fake = _FakeOdoo([_move(2, name="SAK/2027/00002")])
+        res = _run(monkeypatch, s, fake, cfg=type("Bad", (_Cfg,), bad))
+        assert res["success"] is False and fake.asked == []   # nessuna lettura: meglio niente che tutto
+
 
 def test_days_overdue_are_right_as_soon_as_the_invoice_enters(monkeypatch, test_db_session):
     s = test_db_session
@@ -337,6 +409,7 @@ def test_days_overdue_are_right_as_soon_as_the_invoice_enters(monkeypatch, test_
 
 
 def _state(session, minutes_ago=5, **result):
+    session.info.pop("odoo_read_ok", None)
     session.query(SyncState).filter(SyncState.key == "invoices_odoo").delete()
     session.add(SyncState(key="invoices_odoo", last_sync=datetime.utcnow() - timedelta(minutes=minutes_ago),
                           result={"success": True, "partial": False, **result}))
@@ -367,4 +440,13 @@ def test_automatic_emails_skip_an_odoo_invoice_unless_odoo_was_just_read(test_db
         assert skip_reason(odoo, c) == "odoo_non_letto"
     _state(s, minutes_ago=4 * 60)                        # riuscita ma vecchia
     assert skip_reason(odoo, c) == "odoo_non_letto"
+    # Non più confermata in Odoo (in attesa della seconda lettura): né chiesta né sommata.
+    _state(s)
+    odoo.missing_streak = 1
+    s.commit()
+    assert skip_reason(odoo, c) == "odoo_non_confermata" and odoo_unconfirmed(fp) is False
+    assert [i.id for i in overdue_invoices(s, c.id)] == [fp.id]
+    fp.missing_streak = 1                                # FatturaPro: la regola di sempre
+    s.commit()
+    assert skip_reason(fp, c) == "forse_pagata" and [i.id for i in overdue_invoices(s, c.id)] == [fp.id]
     assert odoo_unverified(Invoice(invoice_number="x", amount=1, amount_due=1, source_platform="odoo")) is True

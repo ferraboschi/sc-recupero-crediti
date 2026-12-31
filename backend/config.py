@@ -30,6 +30,9 @@ class Config:
     ODOO_API_KEY = os.getenv("ODOO_API_KEY", "").strip()
     # Codici dei registri di vendita di Odoo da cui leggere le fatture.
     ODOO_INVOICE_JOURNALS = os.getenv("ODOO_INVOICE_JOURNALS", "SAK")
+    # Da Odoo entrano solo le fatture con data fattura da questo giorno in
+    # poi: quelle di prima vivono su FatturaPro (mai la stessa fattura due volte).
+    ODOO_INVOICES_FROM = os.getenv("ODOO_INVOICES_FROM", "2027-01-01")
 
     # Shopify
     SHOPIFY_STORE_URL = os.getenv("SHOPIFY_STORE_URL", "")

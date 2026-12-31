@@ -2372,9 +2372,11 @@ export default function ClientDetail() {
                       <div className="mt-1">
                         <span
                           className="inline-block text-[10px] px-1.5 py-0.5 rounded bg-[rgba(148,163,184,0.15)] text-txt-muted"
-                          title="Sparita dalla lista «Da incassare» di FatturaPro: sta per essere marcata pagata. Usa «Aggiorna incassi adesso» per confermarla subito."
+                          title={inv.source_platform === 'odoo'
+                            ? 'In Odoo questa fattura non risulta più confermata (riportata in bozza o annullata). Se alla prossima lettura è ancora così viene annullata anche qui; se torna confermata resta aperta. Nel frattempo nessuna email la cita.'
+                            : 'Sparita dalla lista «Da incassare» di FatturaPro: sta per essere marcata pagata. Usa «Aggiorna incassi adesso» per confermarla subito.'}
                         >
-                          Conferma incasso in corso ({inv.missing_streak}/2)
+                          {inv.source_platform === 'odoo' ? 'Non più confermata in Odoo: in verifica' : `Conferma incasso in corso (${inv.missing_streak}/2)`}
                         </span>
                       </div>
                     ) : (

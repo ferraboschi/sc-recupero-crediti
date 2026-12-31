@@ -8,6 +8,7 @@ secondo avviso, ``REMINDER_FOLLOWUP_MAX_SYNC_AGE_HOURS``). Altrimenti la
 fattura resta fuori dall'email di oggi, col suo motivo, e rientra da sola al
 primo giro buono. Nel dubbio non si scrive al cliente.
 """
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -15,6 +16,8 @@ from backend.config import config
 from backend.database import Invoice, SyncState
 
 STATE_KEY = "invoices_odoo"
+_MEMO_KEY = "odoo_read_ok"
+_MEMO_SECONDS = 5
 
 
 def _max_hours(cfg=None) -> int:
@@ -60,4 +63,22 @@ def odoo_unverified(invoice, now_utc: Optional[datetime] = None, cfg=None) -> bo
     session = object_session(invoice) if isinstance(invoice, Invoice) else None
     if session is None:
         return True
-    return not odoo_read_status(session, now_utc, cfg)["ok"]
+    if now_utc is not None or cfg is not None:
+        return not odoo_read_status(session, now_utc, cfg)["ok"]
+    # Una lettura al più ogni pochi secondi per sessione: gli elenchi chiamano
+    # questa funzione per ogni fattura.
+    memo = session.info.get(_MEMO_KEY)
+    tick = time.monotonic()
+    if memo is None or tick - memo[0] > _MEMO_SECONDS:
+        memo = (tick, odoo_read_status(session)["ok"])
+        session.info[_MEMO_KEY] = memo
+    return not memo[1]
+
+
+def odoo_unconfirmed(invoice) -> bool:
+    """Fattura di Odoo che all'ultima lettura NON era più confermata (bozza,
+    annullata o non più esistente) e aspetta la seconda lettura: non è un
+    credito certo, non si chiede e non si somma. Per FatturaPro lo stesso
+    contatore significa altro («forse pagata») e resta alle sue regole."""
+    return ((getattr(invoice, "source_platform", None) or "") == "odoo"
+            and (getattr(invoice, "missing_streak", None) or 0) > 0)

@@ -2290,13 +2290,30 @@ def _reconcile_incassi_task() -> dict:
                 partial = True
                 break
 
+        # Gli incassi delle fatture nuove sono in Odoo: una lettura basta (lì
+        # «pagata» è un fatto, non un'assenza da confermare). Mai un'eccezione.
+        odoo_problem = False
+        try:
+            from backend.api.sync_odoo import sync_odoo_invoices_task
+            odoo = sync_odoo_invoices_task()
+            if odoo.get("configured"):
+                marked_paid += odoo.get("paid_detected", 0) or 0
+                odoo_problem = not odoo.get("success") or bool(odoo.get("partial"))
+        except Exception as e:
+            logger.error("Reconcile incassi: lettura Odoo non riuscita (%s)", type(e).__name__)
+            odoo_problem = True
+
         if marked_paid:
             message = (
                 "1 incasso registrato" if marked_paid == 1
                 else f"{marked_paid} incassi registrati"
             )
+            if odoo_problem:
+                message += " (Odoo non letto: riprova tra poco per le fatture di Odoo)"
         elif partial:
             message = "Lista FatturaPro incompleta, riprova tra poco"
+        elif odoo_problem:
+            message = "Nessun nuovo incasso su FatturaPro; Odoo non letto, riprova tra poco"
         else:
             message = "Nessun nuovo incasso da registrare"
 
@@ -2313,7 +2330,13 @@ def _reconcile_incassi_task() -> dict:
 @router.post("/invoices")
 async def sync_invoices(background_tasks: BackgroundTasks):
     """Trigger manual sync of invoices from FatturaPro."""
-    background_tasks.add_task(_locked_task(_sync_invoices_task))
+    def _both():
+        res = _sync_invoices_task()
+        from backend.api.sync_odoo import sync_odoo_invoices_task
+        sync_odoo_invoices_task()
+        return res
+
+    background_tasks.add_task(_locked_task(_both))
     return {
         "status": "sync_started",
         "message": "Invoice sync started in background"

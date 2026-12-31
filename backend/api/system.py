@@ -407,6 +407,13 @@ def get_system_status():
                     f"{n} fatture di Odoo non entrano in Recupero: in Odoo non risultano trasmesse allo SDI"
                 ),
             })
+        if int(odoo_res.get("gone_guard") or 0):
+            alerts.append({
+                "level": "error",
+                "component": "odoo",
+                "message": f"Odoo non restituisce più {odoo_res['gone_guard']} fatture che Recupero conosce: nessuna è stata toccata. "
+                           "Controllare permessi e database della chiave Odoo",
+            })
         if odoo_waiting["scartata"]:
             n = odoo_waiting["scartata"]
             alerts.append({

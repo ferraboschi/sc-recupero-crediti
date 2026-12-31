@@ -596,6 +596,9 @@ def _apply_payment(session, order: PaymentOrder, data: Dict[str, Any]) -> None:
         if inv is None or inv.status in ("paid", "void") or is_in_incasso(inv):
             problem = ("Quando il pagamento è arrivato la fattura risultava già pagata o in incasso: "
                        "controlla se il cliente ha pagato due volte.")
+        elif maybe_paid(inv) and (inv.source_platform or "") == "odoo":
+            problem = ("Quando il pagamento è arrivato la fattura in Odoo non risultava più confermata "
+                       "(riportata in bozza o annullata): controlla in Odoo a che cosa attribuire l'incasso.")
         elif maybe_paid(inv):
             problem = ("Quando il pagamento è arrivato la fattura era appena sparita da «Da incassare» di FatturaPro: "
                        "controlla se il cliente ha pagato due volte.")

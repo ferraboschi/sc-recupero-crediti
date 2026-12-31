@@ -73,7 +73,7 @@ from backend.config import config
 from backend.database import Customer, Invoice, InvoiceReminderEmail
 from backend.engine.agents import agents_of
 from backend.engine.format import fmt_date, fmt_eur, invoice_label, italian_today, safe_filename  # noqa: F401 (riesportati)
-from backend.engine.odoo_gate import odoo_unverified
+from backend.engine.odoo_gate import odoo_unconfirmed, odoo_unverified
 from backend.engine.online_payments import email_link, example_link, in_progress_now, paid_online
 from backend.engine.verify import verify_invoice_customer
 
@@ -135,6 +135,7 @@ SKIP_LABELS = {
     "scadenza_stimata": "Scadenza stimata, non letta dallo scadenzario",
     "forse_pagata": "Forse già pagata (sparita da FatturaPro, in conferma)",
     "odoo_non_letto": "Fattura di Odoo: ultima lettura di Odoo non riuscita o non recente",
+    "odoo_non_confermata": "Fattura di Odoo non più confermata (in bozza o annullata in Odoo): in verifica",
     "abbinamento_da_verificare": "Abbinamento fattura→cliente da verificare (audit)",
     "senza_email": "Cliente senza email",
     "email_non_valida": "Email del cliente non valida",
@@ -320,6 +321,8 @@ def skip_reason(invoice: Invoice, customer: Optional[Customer]) -> Optional[str]
         return "scadenza_stimata"
     # Sparita dalla lista «da incassare» di FatturaPro ma non ancora
     # confermata pagata (servono due letture): quasi certamente saldata.
+    if odoo_unconfirmed(invoice):
+        return "odoo_non_confermata"
     if (getattr(invoice, "missing_streak", None) or 0) > 0:
         return "forse_pagata"
     # Fattura di Odoo: «non pagata» vale solo se Odoo è stato riletto da poco.
@@ -364,6 +367,7 @@ def overdue_invoices(session: Session, customer_id: int, exclude_id: Optional[in
         if not (getattr(inv, "payment_pending", None) and getattr(inv, "bounced_at", None) is None)
         and not online_payment_in_progress(inv)
         and not odoo_unverified(inv)
+        and not odoo_unconfirmed(inv)
     ]
 
 

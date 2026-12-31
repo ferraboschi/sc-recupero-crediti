@@ -10,9 +10,12 @@ solo le righe della propria fonte.
 LE REGOLE, per una fattura di Odoo:
 
 - QUALI. Fatture cliente (``out_invoice``) CONFERMATE, dei registri di vendita
-  elencati in ``ODOO_INVOICE_JOURNALS``, in euro, con un residuo aperto. Le
-  note di credito non entrano come righe: riducono il residuo della fattura a
-  cui Odoo le ha riconciliate.
+  elencati in ``ODOO_INVOICE_JOURNALS``, con data fattura da
+  ``ODOO_INVOICES_FROM`` in poi (quelle di prima vivono su FatturaPro: mai la
+  stessa fattura da due fonti), in euro, con un residuo aperto. Le note di
+  credito non entrano come righe: riducono il residuo della fattura solo
+  quando in Odoo sono RICONCILIATE con lei; lo stesso vale per un incasso
+  registrato ma non ancora abbinato alla fattura (il residuo resta pieno).
 - SDI. Stessa regola di FatturaPro (owner): entra solo una fattura che lo SDI
   ha consegnato o di cui ha dichiarato la mancata consegna. Non trasmessa, in
   elaborazione o scartata resta fuori — CONTATA, mai in silenzio — e rientra
@@ -23,7 +26,12 @@ LE REGOLE, per una fattura di Odoo:
   zero = pagata (subito: è un fatto). Stornata per intero da una nota di
   credito = annullata, non incassata. Tornata in bozza, annullata o non più
   esistente = annullata, ma solo alla SECONDA lettura consecutiva (una
-  fattura riaperta per una correzione torna confermata dopo pochi minuti).
+  fattura riaperta per una correzione torna confermata dopo pochi minuti);
+  nel frattempo nessuna email la cita. Se a «non esistere più» sono molte
+  insieme, è il collegamento ad avere un problema (permessi, database
+  sbagliato), non le fatture: non si decide nulla e lo si segnala.
+- CONTATTI. Telefono ed email dei clienti NON si prendono da Odoo: restano
+  quelli che Recupero ha già (decisione da prendere con l'owner).
 - NEL DUBBIO NIENTE. Con una lettura incompleta o fallita non si chiude e non
   si annulla nulla; ciò che è stato letto si aggiorna. Lo stato dell'ultima
   lettura è in ``sync_state`` (chiave ``invoices_odoo``): le email automatiche
@@ -33,13 +41,13 @@ LE REGOLE, per una fattura di Odoo:
 Qui non si scrive MAI su Odoo.
 """
 import logging
+import re
 from datetime import date, datetime
 from typing import Any, Dict, Iterable, List, Optional
 
 from backend.config import config
 from backend.connectors.odoo import OdooConnector, OdooError, odoo_configured
-from backend.database import Customer, Invoice
-from backend.engine.piva import validate_piva
+from backend.database import Invoice
 from backend.engine.sdi import SDI_FINAL_OK
 
 logger = logging.getLogger(__name__)
@@ -49,6 +57,13 @@ STATE_KEY = "invoices_odoo"
 # Letture consecutive complete prima di annullare una fattura che in Odoo non
 # è più confermata (bozza, annullata, cancellata).
 GONE_STREAK = 2
+# Guardia: se le fatture note che Odoo non restituisce più sono più di queste
+# E più di questa quota delle note aperte, non è credibile che siano state
+# tutte cancellate: nessuna decisione, si segnala.
+GONE_GUARD_ABS = 2
+GONE_GUARD_SHARE = 0.2
+# Un riferimento d'ordine si mostra solo se è UNO e semplice («S00042»).
+_ORDER_RE = re.compile(r"^[A-Za-z0-9/_\-]{1,24}$")
 # Prefisso dell'ordine di Odoo nel campo d'aggancio ordini: la riga è già
 # agganciata, l'abbinamento per importo con gli ordini Shopify la salta.
 ORDER_ID_PREFIX = "odoo:"
@@ -72,6 +87,16 @@ _MOVE_FIELDS = [
     "amount_residual", "payment_state", "invoice_origin", "l10n_it_edi_state",
     "commercial_partner_id", "currency_id",
 ]
+
+
+def invoices_from(cfg=None) -> Optional[date]:
+    """Il primo giorno di fattura che si legge da Odoo; None = valore non
+    leggibile (il passo si ferma: meglio niente che anche le fatture vecchie)."""
+    raw = str(getattr(cfg or config, "ODOO_INVOICES_FROM", "") or "").strip()
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
 
 
 def journal_codes(cfg=None) -> List[str]:
@@ -119,15 +144,18 @@ def _chunks(items: List[int], size: int = 200) -> Iterable[List[int]]:
 
 # ── Lettura ───────────────────────────────────────────────────────────
 
-def fetch_snapshot(connector, codes: List[str], known_ids: Iterable[int]) -> Dict[str, Any]:
+def fetch_snapshot(connector, codes: List[str], known_ids: Iterable[int], since: Optional[date] = None) -> Dict[str, Any]:
     """Ciò che serve di Odoo, in una fotografia: le fatture aperte, la rata
     aperta più vecchia di ciascuna, le schede dei clienti e lo stato ATTUALE
     delle fatture che conosciamo come aperte ma non sono più nell'elenco."""
     complete = True
-    open_moves, ok = connector.search_all("account.move", [
+    domain = [
         ["move_type", "=", "out_invoice"], ["state", "=", "posted"],
         ["journal_id.code", "in", codes], ["amount_residual", ">", 0],
-    ], _MOVE_FIELDS)
+    ]
+    if since is not None:
+        domain.append(["invoice_date", ">=", since.isoformat()])
+    open_moves, ok = connector.search_all("account.move", domain, _MOVE_FIELDS)
     complete = complete and ok
     open_ids = [m["id"] for m in open_moves if isinstance(m.get("id"), int)]
 
@@ -197,11 +225,11 @@ def _fill_from_move(inv: Invoice, move: dict, snap: Dict[str, Any]) -> None:
     issue = _to_date(move.get("invoice_date"))
     if issue:
         inv.issue_date = issue
-    due = snap["due_by_move"].get(move["id"]) or _to_date(move.get("invoice_date_due"))
+    due = (snap.get("due_by_move") or {}).get(move["id"]) or _to_date(move.get("invoice_date_due"))
     if due:
         inv.due_date = due
         inv.due_date_source = "real"
-    partner = snap["partners"].get(_m2o_id(move.get("commercial_partner_id")) or 0) or {}
+    partner = (snap.get("partners") or {}).get(_m2o_id(move.get("commercial_partner_id")) or 0) or {}
     name = str(partner.get("name") or "").strip() or _m2o_name(move.get("commercial_partner_id")).strip()
     if name:
         # Mai sovrascrivere il nome con un valore vuoto: è l'evidenza dell'audit.
@@ -209,7 +237,7 @@ def _fill_from_move(inv: Invoice, move: dict, snap: Dict[str, Any]) -> None:
     if partner.get("vat"):
         inv.customer_piva_raw = str(partner["vat"]).strip()
     origin = str(move.get("invoice_origin") or "").strip()
-    if origin and not inv.shopify_order_id:
+    if _ORDER_RE.fullmatch(origin) and not inv.shopify_order_id:
         inv.shopify_order_id = f"{ORDER_ID_PREFIX}{origin}"
         inv.shopify_order_number = origin
 
@@ -226,19 +254,29 @@ def apply_snapshot(session, snap: Dict[str, Any], now: Optional[datetime] = None
         "skipped_currency": 0, "skipped_unreadable": 0, "awaiting_confirmation": 0,
         "open_in_odoo": len(snap.get("open") or []),
     }
+    out["duplicates_voided"] = 0
+    out["gone_guard"] = 0
     by_source: Dict[str, Invoice] = {}
     for row in session.query(Invoice).filter(Invoice.source_platform == SOURCE).order_by(Invoice.id.asc()).all():
-        if row.source_id:
-            by_source.setdefault(str(row.source_id), row)
+        if not row.source_id:
+            continue
+        first = by_source.setdefault(str(row.source_id), row)
+        if first is not row and row.status not in ("paid", "void"):
+            # La stessa fattura di Odoo due volte: vale la prima riga, l'altra
+            # non deve restare un credito aperto che nessuno aggiorna.
+            if _void_invoice(session, row, "riga doppia della stessa fattura di Odoo"):
+                out["duplicates_voided"] += 1
 
     seen = set()
     for move in snap.get("open") or []:
         mid = move.get("id")
         residual = _money(move.get("amount_residual"))
+        if isinstance(mid, int) and not isinstance(mid, bool):
+            # Vista nell'elenco: comunque vada, non è «sparita».
+            seen.add(str(mid))
         if not isinstance(mid, int) or not move.get("name") or residual is None or residual <= 0:
             out["skipped_unreadable"] += 1
             continue
-        seen.add(str(mid))
         if _m2o_name(move.get("currency_id")).upper() not in ("EUR", ""):
             out["skipped_currency"] += 1
             continue
@@ -291,26 +329,42 @@ def apply_snapshot(session, snap: Dict[str, Any], now: Optional[datetime] = None
     # decide sullo stato che Odoo ne dà ADESSO, mai sull'assenza.
     if complete:
         others = snap.get("others") or {}
-        for key, inv in by_source.items():
-            if key in seen or inv.status in ("paid", "void"):
-                continue
+        pending = [(key, inv) for key, inv in by_source.items() if key not in seen and inv.status not in ("paid", "void")]
+        known_open = sum(1 for inv in by_source.values() if inv.status not in ("paid", "void"))
+        gone = sum(1 for key, _ in pending if not (key.isdigit() and int(key) in others))
+        guard = gone > GONE_GUARD_ABS and gone > known_open * GONE_GUARD_SHARE
+        if guard:
+            out["gone_guard"] = gone
+            logger.warning("Odoo: %s fatture note non più restituite — nessuna decisione in questo giro", gone)
+        for key, inv in pending:
             move = others.get(int(key)) if key.isdigit() else None
-            state = (move or {}).get("state")
-            residual = _money((move or {}).get("amount_residual"))
-            if move is not None and state == "posted" and move.get("move_type") == "out_invoice" and residual is not None:
-                if residual > 0:
-                    # Confermata e ancora aperta, ma fuori dall'elenco (registro
-                    # cambiato, o nata fra una lettura e l'altra): nessuna decisione.
-                    out["awaiting_confirmation"] += 1
+            if move is None:
+                if guard:
                     continue
-                if move.get("payment_state") == "reversed":
-                    if _void_invoice(session, inv, "stornata per intero da una nota di credito (Odoo): non incassata"):
-                        out["voided"] += 1
+            else:
+                state = move.get("state")
+                residual = _money(move.get("amount_residual"))
+                if state == "posted" and move.get("move_type") == "out_invoice":
+                    if residual is None:
+                        out["skipped_unreadable"] += 1      # non leggibile: nessuna decisione
+                        continue
+                    if residual > 0:
+                        # Confermata e ancora aperta ma fuori dall'elenco (registro
+                        # cambiato, nata fra una lettura e l'altra): resta aperta,
+                        # con i dati di ADESSO.
+                        _fill_from_move(inv, move, snap)
+                        inv.missing_streak = 0
+                        inv.updated_at = now
+                        out["updated"] += 1
+                        continue
+                    if move.get("payment_state") == "reversed":
+                        if _void_invoice(session, inv, "stornata per intero da una nota di credito (Odoo): non incassata"):
+                            out["voided"] += 1
+                        continue
+                    _mark_paid(inv, now)
+                    out["paid_detected"] += 1
+                    logger.info("Odoo: fattura %s pagata (residuo zero in Odoo)", inv.invoice_number)
                     continue
-                _mark_paid(inv, now)
-                out["paid_detected"] += 1
-                logger.info("Odoo: fattura %s pagata (residuo zero in Odoo)", inv.invoice_number)
-                continue
             streak = (inv.missing_streak or 0) + 1
             if streak >= GONE_STREAK:
                 reason = ("non più esistente in Odoo" if move is None
@@ -321,36 +375,6 @@ def apply_snapshot(session, snap: Dict[str, Any], now: Optional[datetime] = None
                 inv.missing_streak = streak
                 out["awaiting_confirmation"] += 1
     return out
-
-
-def fill_contacts(session, snap: Dict[str, Any]) -> int:
-    """Telefono ed email mancanti dalla scheda Odoo — solo quando la P.IVA
-    della scheda Odoo è valida ed è LA STESSA del cliente di Recupero: è il
-    numero a cui parte un sollecito, non si scrive per somiglianza di nome."""
-    partner_by_move = {
-        str(m["id"]): snap["partners"].get(_m2o_id(m.get("commercial_partner_id")) or 0)
-        for m in snap.get("open") or [] if isinstance(m.get("id"), int)
-    }
-    filled = 0
-    rows = session.query(Invoice, Customer).join(Customer, Customer.id == Invoice.customer_id).filter(
-        Invoice.source_platform == SOURCE, Invoice.status.notin_(("paid", "void")),
-        Customer.merged_into.is_(None), (Customer.phone.is_(None)) | (Customer.email.is_(None)),
-    ).all()
-    for inv, customer in rows:
-        partner = partner_by_move.get(str(inv.source_id)) or {}
-        piva = validate_piva(partner.get("vat"))
-        if not piva or piva != validate_piva(customer.partita_iva):
-            continue
-        changed = False
-        phone, email = str(partner.get("phone") or "").strip(), str(partner.get("email") or "").strip()
-        if phone and not customer.phone:
-            customer.phone, changed = phone, True
-        if email and not customer.email:
-            customer.email, changed = email, True
-        if changed:
-            customer.updated_at = datetime.utcnow()
-            filled += 1
-    return filled
 
 
 # ── Il passo del sync ─────────────────────────────────────────────────
@@ -374,6 +398,13 @@ def sync_odoo_invoices_task(connector=None, cfg=None) -> Dict[str, Any]:
         _persist_sync_status(STATE_KEY, result)
         return result
 
+    since = invoices_from(cfg)
+    result["invoices_from"] = since.isoformat() if since else None
+    if since is None:
+        result["error"] = "data d'inizio non leggibile (ODOO_INVOICES_FROM, formato AAAA-MM-GG)"
+        _persist_sync_status(STATE_KEY, result)
+        return result
+
     session = get_session_direct()
     own = connector is None
     try:
@@ -383,9 +414,8 @@ def sync_odoo_invoices_task(connector=None, cfg=None) -> Dict[str, Any]:
                 Invoice.source_platform == SOURCE, Invoice.status.notin_(("paid", "void")),
             ).all() if sid and str(sid).isdigit()
         ]
-        snap = fetch_snapshot(connector, codes, known)
+        snap = fetch_snapshot(connector, codes, known, since)
         result.update(apply_snapshot(session, snap))
-        result["contacts_filled"] = fill_contacts(session, snap)
         session.commit()
         # Giorni di ritardo subito giusti anche per le righe appena entrate
         # (il ricalcolo generale è già passato col giro di FatturaPro).
