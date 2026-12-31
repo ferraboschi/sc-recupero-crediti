@@ -63,6 +63,7 @@ _sync_lock = threading.Lock()
 # Track last sync results
 _sync_status = {
     "invoices": {"last_sync": None, "result": None},
+    "invoices_odoo": {"last_sync": None, "result": None},
     "customers": {"last_sync": None, "result": None},
     "matching": {"last_sync": None, "result": None},
     "auto_create": {"last_sync": None, "result": None},
@@ -1986,6 +1987,9 @@ def _match_orders_task() -> dict:
             unmatched_invoices = session.query(Invoice).filter(
                 Invoice.customer_id == cust.id,
                 Invoice.shopify_order_id.is_(None),
+                # Una fattura di Odoo nasce da un ordine di Odoo: mai
+                # agganciarla per importo a un ordine Shopify.
+                Invoice.source_platform != "odoo",
             ).order_by(Invoice.issue_date.asc(), Invoice.id.asc()).all()
 
             if not unmatched_invoices:
@@ -2286,13 +2290,30 @@ def _reconcile_incassi_task() -> dict:
                 partial = True
                 break
 
+        # Gli incassi delle fatture nuove sono in Odoo: una lettura basta (lì
+        # «pagata» è un fatto, non un'assenza da confermare). Mai un'eccezione.
+        odoo_problem = False
+        try:
+            from backend.api.sync_odoo import sync_odoo_invoices_task
+            odoo = sync_odoo_invoices_task()
+            if odoo.get("configured"):
+                marked_paid += odoo.get("paid_detected", 0) or 0
+                odoo_problem = not odoo.get("success") or bool(odoo.get("partial"))
+        except Exception as e:
+            logger.error("Reconcile incassi: lettura Odoo non riuscita (%s)", type(e).__name__)
+            odoo_problem = True
+
         if marked_paid:
             message = (
                 "1 incasso registrato" if marked_paid == 1
                 else f"{marked_paid} incassi registrati"
             )
+            if odoo_problem:
+                message += " (Odoo non letto: riprova tra poco per le fatture di Odoo)"
         elif partial:
             message = "Lista FatturaPro incompleta, riprova tra poco"
+        elif odoo_problem:
+            message = "Nessun nuovo incasso su FatturaPro; Odoo non letto, riprova tra poco"
         else:
             message = "Nessun nuovo incasso da registrare"
 
@@ -2309,7 +2330,15 @@ def _reconcile_incassi_task() -> dict:
 @router.post("/invoices")
 async def sync_invoices(background_tasks: BackgroundTasks):
     """Trigger manual sync of invoices from FatturaPro."""
-    background_tasks.add_task(_locked_task(_sync_invoices_task))
+    def _both():
+        try:
+            return _sync_invoices_task()
+        finally:
+            # Odoo si legge comunque, anche se FatturaPro ha avuto un problema.
+            from backend.api.sync_odoo import sync_odoo_invoices_task
+            sync_odoo_invoices_task()
+
+    background_tasks.add_task(_locked_task(_both))
     return {
         "status": "sync_started",
         "message": "Invoice sync started in background"
@@ -2424,6 +2453,17 @@ def _full_sync_task(include_order_matching: bool = True, manual: bool = False) -
         except Exception as e:
             logger.error(f"Invoice sync failed: {e}", exc_info=True)
             results["invoices"] = {"error": str(e)}
+
+        # Step 1 bis: le fatture NUOVE (dal 1/1/2027) vivono in Odoo. Fonte
+        # separata, righe separate (source_platform «odoo»): un errore qui non
+        # tocca FatturaPro, e viceversa. Il passo non solleva mai eccezioni.
+        _set_progress("invoices", "Fatture (Odoo)", 1, total_steps)
+        try:
+            from backend.api.sync_odoo import sync_odoo_invoices_task
+            results["invoices_odoo"] = sync_odoo_invoices_task()
+        except Exception as e:
+            logger.error("Odoo invoice sync failed: %s", type(e).__name__)
+            results["invoices_odoo"] = {"error": type(e).__name__}
 
         # Step 2: Sync customers from Shopify
         _set_progress("customers", "Clienti (Shopify)", 2, total_steps)

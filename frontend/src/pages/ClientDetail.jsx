@@ -1223,9 +1223,9 @@ export default function ClientDetail() {
                       {sug.due_date ? `scad. ${formatDate(sug.due_date)}` : formatDate(sug.issue_date)}
                     </span>
                     <span className={`sc-badge ${
-                      sug.source_platform === 'fatturapro' ? 'bg-accent-purple/15 text-accent-purple' : 'bg-accent-teal/15 text-accent-teal'
+                      sug.source_platform === 'fatturapro' ? 'bg-accent-purple/15 text-accent-purple' : sug.source_platform === 'odoo' ? 'bg-accent-blue/15 text-accent-blue' : 'bg-accent-teal/15 text-accent-teal'
                     }`}>
-                      {sug.source_platform === 'fatturapro' ? 'FPro' : 'F24'}
+                      {sug.source_platform === 'fatturapro' ? 'FPro' : sug.source_platform === 'odoo' ? 'Odoo' : 'F24'}
                     </span>
                   </div>
                 </div>
@@ -2264,9 +2264,9 @@ export default function ClientDetail() {
                   </td>
                   <td className="px-3 py-3 text-sm">
                     <span className={`sc-badge ${
-                      inv.source_platform === 'fatturapro' ? 'bg-accent-purple/15 text-accent-purple' : 'bg-accent-teal/15 text-accent-teal'
+                      inv.source_platform === 'fatturapro' ? 'bg-accent-purple/15 text-accent-purple' : inv.source_platform === 'odoo' ? 'bg-accent-blue/15 text-accent-blue' : 'bg-accent-teal/15 text-accent-teal'
                     }`}>
-                      {inv.source_platform === 'fatturapro' ? 'FPro' : 'F24'}
+                      {inv.source_platform === 'fatturapro' ? 'FPro' : inv.source_platform === 'odoo' ? 'Odoo' : 'F24'}
                     </span>
                   </td>
                   <td className="px-3 py-3 text-sm text-right font-medium text-txt-primary">{formatCurrency(inv.amount_due)}</td>
@@ -2372,9 +2372,11 @@ export default function ClientDetail() {
                       <div className="mt-1">
                         <span
                           className="inline-block text-[10px] px-1.5 py-0.5 rounded bg-[rgba(148,163,184,0.15)] text-txt-muted"
-                          title="Sparita dalla lista «Da incassare» di FatturaPro: sta per essere marcata pagata. Usa «Aggiorna incassi adesso» per confermarla subito."
+                          title={inv.source_platform === 'odoo'
+                            ? 'In Odoo questa fattura non risulta più confermata (riportata in bozza o annullata) oppure Odoo non la restituisce più. Se torna confermata resta aperta; se resta in bozza o annullata viene annullata anche qui. Nel frattempo nessuna email la cita. Vedi gli avvisi in Sistema.'
+                            : 'Sparita dalla lista «Da incassare» di FatturaPro: sta per essere marcata pagata. Usa «Aggiorna incassi adesso» per confermarla subito.'}
                         >
-                          Conferma incasso in corso ({inv.missing_streak}/2)
+                          {inv.source_platform === 'odoo' ? 'Non più confermata in Odoo: in verifica' : `Conferma incasso in corso (${inv.missing_streak}/2)`}
                         </span>
                       </div>
                     ) : (
@@ -2589,9 +2591,9 @@ export default function ClientDetail() {
                     <td className="px-3 py-3 text-sm font-medium text-txt-primary">{inv.invoice_number}</td>
                     <td className="px-3 py-3 text-sm">
                       <span className={`sc-badge ${
-                        inv.source_platform === 'fatturapro' ? 'bg-accent-purple/15 text-accent-purple' : 'bg-accent-teal/15 text-accent-teal'
+                        inv.source_platform === 'fatturapro' ? 'bg-accent-purple/15 text-accent-purple' : inv.source_platform === 'odoo' ? 'bg-accent-blue/15 text-accent-blue' : 'bg-accent-teal/15 text-accent-teal'
                       }`}>
-                        {inv.source_platform === 'fatturapro' ? 'FPro' : 'F24'}
+                        {inv.source_platform === 'fatturapro' ? 'FPro' : inv.source_platform === 'odoo' ? 'Odoo' : 'F24'}
                       </span>
                     </td>
                     <td className="px-3 py-3 text-sm text-right font-medium text-accent-green">{formatCurrency(inv.amount)}</td>

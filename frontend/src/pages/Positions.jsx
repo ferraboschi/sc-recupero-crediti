@@ -16,6 +16,7 @@ const SOURCES = [
   { value: '', label: 'Tutte' },
   { value: 'fatturapro', label: 'FatturaPro' },
   { value: 'fatture24', label: 'Fattura24' },
+  { value: 'odoo', label: 'Odoo' },
 ]
 
 const OVERDUE_OPTIONS = [
@@ -237,12 +238,14 @@ export default function Positions() {
   const getSourceLabel = (source) => {
     if (source === 'fatturapro') return 'FatturaPro'
     if (source === 'fatture24') return 'Fattura24'
+    if (source === 'odoo') return 'Odoo'
     return source || '-'
   }
 
   const getSourceBadge = (source) => {
     if (source === 'fatturapro') return 'bg-[rgba(167,139,250,0.15)] text-accent-purple'
     if (source === 'fatture24') return 'bg-[rgba(45,212,191,0.15)] text-accent-teal'
+    if (source === 'odoo') return 'bg-accent-blue/15 text-accent-blue'
     return 'bg-[rgba(148,163,184,0.15)] text-txt-muted'
   }
 
