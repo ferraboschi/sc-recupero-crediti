@@ -249,6 +249,9 @@ def _fill_from_move(inv: Invoice, move: dict, snap: Dict[str, Any]) -> None:
     due = (snap.get("due_by_move") or {}).get(move["id"])
     if due is None and (inv.due_date is None or (inv.due_date_source or "assumed") != "real"):
         due = _to_date(move.get("invoice_date_due"))
+        issue_day = _to_date(move.get("invoice_date")) or inv.issue_date
+        if due and issue_day and due < issue_day:
+            due = None      # una scadenza prima dell'emissione non è un dato: resta stimata
     if due:
         inv.due_date = due
         inv.due_date_source = "real"

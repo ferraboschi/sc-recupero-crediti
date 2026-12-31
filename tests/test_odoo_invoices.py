@@ -233,6 +233,14 @@ def test_a_due_date_only_estimated_is_replaced_when_odoo_gives_one(test_db_sessi
     assert (inv.due_date, inv.due_date_source) == (date(2027, 2, 28), "real")
 
 
+def test_a_due_date_before_the_issue_date_is_not_taken_as_real(test_db_session):
+    s = test_db_session
+    apply_snapshot(s, _snap([_move(1, due="2027-01-10")]))          # emessa il 16/01
+    s.commit()
+    (inv,) = _odoo_rows(s)
+    assert (inv.due_date, inv.due_date_source) == (None, None)       # resta stimata, fuori dalle email
+
+
 def test_paid_wins_over_a_rejected_sdi_state(test_db_session):
     s = test_db_session
     apply_snapshot(s, _snap([_move(1)]))

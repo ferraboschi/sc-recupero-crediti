@@ -413,7 +413,8 @@ def get_system_status():
                 "component": "odoo",
                 "message": f"Odoo non restituisce più {odoo_res['gone_unconfirmed']} fattur{'a' if int(odoo_res['gone_unconfirmed']) == 1 else 'e'} "
                            "che Recupero conosce: resta «in verifica», aperta e fuori dalle email. Controllare permessi e database "
-                           "della chiave Odoo; se in Odoo è stata davvero cancellata, cambiarle stato a mano in Posizioni",
+                           "della chiave Odoo. Se in Odoo è stata davvero cancellata, oggi non c'è un pulsante per chiuderla qui: "
+                           "va chiesto a chi segue la piattaforma",
             })
         if int(odoo_res.get("before_cutoff") or 0):
             n = int(odoo_res["before_cutoff"])
