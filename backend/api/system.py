@@ -158,6 +158,9 @@ def get_system_status():
         invoices_f24 = session.query(func.count(Invoice.id)).filter(
             Invoice.source_platform == "fatture24"
         ).scalar() or 0
+        invoices_odoo = session.query(func.count(Invoice.id)).filter(
+            Invoice.source_platform == "odoo"
+        ).scalar() or 0
 
         total_crediti = session.query(func.sum(Invoice.amount_due)).filter(
             Invoice.status != "paid"
@@ -221,6 +224,40 @@ def get_system_status():
                 "legacy_orphans": fp.get("legacy_orphans", 0),
                 "number_conflicts": fp.get("number_conflicts", 0),
             }
+
+        # Odoo: le fatture nuove dal 1/1/2027 (sola lettura).
+        from backend.connectors.odoo import odoo_configured
+        odoo_res = _sync_status.get("invoices_odoo", {}).get("result") or {}
+        odoo_waiting = {
+            "not_sent": int(odoo_res.get("skipped_not_sent") or 0),
+            "pending": int(odoo_res.get("skipped_pending") or 0),
+            "scartata": int(odoo_res.get("skipped_scartata") or 0),
+        }
+        connectors["odoo"] = {
+            "configured": odoo_configured(),
+            "status": "not_configured",
+            "last_result": None,
+        }
+        if connectors["odoo"]["configured"]:
+            connectors["odoo"]["status"] = "unknown"
+            if odoo_res:
+                connectors["odoo"]["status"] = (
+                    "error" if not odoo_res.get("success") else "warning" if odoo_res.get("partial") else "ok"
+                )
+                connectors["odoo"]["last_result"] = {
+                    "success": odoo_res.get("success"), "partial": odoo_res.get("partial"),
+                    "error": odoo_res.get("error"),
+                    "created": odoo_res.get("created", 0), "updated": odoo_res.get("updated", 0),
+                    "paid_detected": odoo_res.get("paid_detected", 0), "voided": odoo_res.get("voided", 0),
+                    "open_in_odoo": odoo_res.get("open_in_odoo", 0), "waiting_sdi": odoo_waiting,
+                    "skipped_currency": odoo_res.get("skipped_currency", 0),
+                    "skipped_unreadable": odoo_res.get("skipped_unreadable", 0),
+                }
+                if odoo_res.get("success"):
+                    connectors["odoo"]["note"] = (
+                        f"{odoo_res.get('open_in_odoo', 0)} fatture aperte in Odoo · "
+                        f"{sum(odoo_waiting.values())} non entrate per lo stato SDI"
+                    )
 
         cust_result = _sync_status.get("customers", {}).get("result")
         if not connectors["shopify"]["configured"]:
@@ -340,6 +377,44 @@ def get_system_status():
                 "message": f"FatturaPro errore: {connectors['fatturapro']['last_result'].get('error', 'sconosciuto')}"
             })
 
+        if not connectors["odoo"]["configured"]:
+            alerts.append({
+                "level": "warning",
+                "component": "odoo",
+                "message": "Odoo non collegato: le fatture emesse in Odoo (dal 1° gennaio 2027) non entrano in Recupero — "
+                           "impostare ODOO_URL e ODOO_API_KEY su Render",
+            })
+        elif connectors["odoo"]["status"] == "error":
+            alerts.append({
+                "level": "error",
+                "component": "odoo",
+                "message": f"Odoo errore: {(connectors['odoo']['last_result'] or {}).get('error') or 'sconosciuto'} — "
+                           "le fatture di Odoo restano com'erano e le email automatiche non le citano",
+            })
+        elif connectors["odoo"]["status"] == "warning":
+            alerts.append({
+                "level": "warning",
+                "component": "odoo",
+                "message": "Odoo letto solo in parte: nessuna fattura di Odoo viene chiusa in questo giro",
+            })
+        if odoo_waiting["not_sent"]:
+            n = odoo_waiting["not_sent"]
+            alerts.append({
+                "level": "warning",
+                "component": "odoo",
+                "message": (
+                    "1 fattura di Odoo non entra in Recupero: in Odoo non risulta trasmessa allo SDI" if n == 1 else
+                    f"{n} fatture di Odoo non entrano in Recupero: in Odoo non risultano trasmesse allo SDI"
+                ),
+            })
+        if odoo_waiting["scartata"]:
+            n = odoo_waiting["scartata"]
+            alerts.append({
+                "level": "warning",
+                "component": "odoo",
+                "message": f"{n} fattur{'a' if n == 1 else 'e'} di Odoo scartat{'a' if n == 1 else 'e'} dallo SDI: da correggere in Odoo",
+            })
+
         shopify_err = connectors["shopify"].get("error")
         if shopify_err:
             if "401" in str(shopify_err):
@@ -407,6 +482,7 @@ def get_system_status():
                         "unmatched": invoices_unmatched,
                         "fatturapro": invoices_fp,
                         "fattura24": invoices_f24,
+                        "odoo": invoices_odoo,
                     },
                     "cases": {"open": open_cases},
                 },

@@ -80,6 +80,7 @@ REASON_SHORT = {
     "riaperta_dopo_pagamento": "riaperta dopo un pagamento online",
     "scadenza_stimata": "scadenza stimata",
     "forse_pagata": "forse già pagata",
+    "odoo_non_letto": "Odoo non riletto di recente",
     "abbinamento_da_verificare": "abbinamento da verificare",
     "senza_email": "senza email",
     "email_non_valida": "email non valida",

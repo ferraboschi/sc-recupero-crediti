@@ -387,7 +387,7 @@ export default function System() {
             <div key={name} className="px-6 py-4 flex items-center justify-between">
               <div className="flex items-center gap-4">
                 <div className="w-10 h-10 rounded-lg bg-dark-surface flex items-center justify-center text-lg font-bold text-txt-secondary">
-                  {name === 'fatturapro' ? 'FP' : name === 'fattura24' ? 'F24' : name === 'shopify' ? 'SH' : name.slice(0, 2).toUpperCase()}
+                  {name === 'fatturapro' ? 'FP' : name === 'fattura24' ? 'F24' : name === 'shopify' ? 'SH' : name === 'odoo' ? 'OD' : name.slice(0, 2).toUpperCase()}
                 </div>
                 <div>
                   <p className="font-semibold text-txt-primary capitalize">
@@ -475,6 +475,10 @@ export default function System() {
               <div className="flex justify-between pl-4">
                 <span className="text-xs text-txt-muted">Fattura24</span>
                 <span className="text-xs text-txt-secondary">{database.tables.invoices.fattura24}</span>
+              </div>
+              <div className="flex justify-between pl-4">
+                <span className="text-xs text-txt-muted">Odoo</span>
+                <span className="text-xs text-txt-secondary">{database.tables.invoices.odoo ?? 0}</span>
               </div>
             </div>
             <div className="flex justify-between">

@@ -1223,9 +1223,9 @@ export default function ClientDetail() {
                       {sug.due_date ? `scad. ${formatDate(sug.due_date)}` : formatDate(sug.issue_date)}
                     </span>
                     <span className={`sc-badge ${
-                      sug.source_platform === 'fatturapro' ? 'bg-accent-purple/15 text-accent-purple' : 'bg-accent-teal/15 text-accent-teal'
+                      sug.source_platform === 'fatturapro' ? 'bg-accent-purple/15 text-accent-purple' : sug.source_platform === 'odoo' ? 'bg-accent-blue/15 text-accent-blue' : 'bg-accent-teal/15 text-accent-teal'
                     }`}>
-                      {sug.source_platform === 'fatturapro' ? 'FPro' : 'F24'}
+                      {sug.source_platform === 'fatturapro' ? 'FPro' : sug.source_platform === 'odoo' ? 'Odoo' : 'F24'}
                     </span>
                   </div>
                 </div>
@@ -2264,9 +2264,9 @@ export default function ClientDetail() {
                   </td>
                   <td className="px-3 py-3 text-sm">
                     <span className={`sc-badge ${
-                      inv.source_platform === 'fatturapro' ? 'bg-accent-purple/15 text-accent-purple' : 'bg-accent-teal/15 text-accent-teal'
+                      inv.source_platform === 'fatturapro' ? 'bg-accent-purple/15 text-accent-purple' : inv.source_platform === 'odoo' ? 'bg-accent-blue/15 text-accent-blue' : 'bg-accent-teal/15 text-accent-teal'
                     }`}>
-                      {inv.source_platform === 'fatturapro' ? 'FPro' : 'F24'}
+                      {inv.source_platform === 'fatturapro' ? 'FPro' : inv.source_platform === 'odoo' ? 'Odoo' : 'F24'}
                     </span>
                   </td>
                   <td className="px-3 py-3 text-sm text-right font-medium text-txt-primary">{formatCurrency(inv.amount_due)}</td>
@@ -2589,9 +2589,9 @@ export default function ClientDetail() {
                     <td className="px-3 py-3 text-sm font-medium text-txt-primary">{inv.invoice_number}</td>
                     <td className="px-3 py-3 text-sm">
                       <span className={`sc-badge ${
-                        inv.source_platform === 'fatturapro' ? 'bg-accent-purple/15 text-accent-purple' : 'bg-accent-teal/15 text-accent-teal'
+                        inv.source_platform === 'fatturapro' ? 'bg-accent-purple/15 text-accent-purple' : inv.source_platform === 'odoo' ? 'bg-accent-blue/15 text-accent-blue' : 'bg-accent-teal/15 text-accent-teal'
                       }`}>
-                        {inv.source_platform === 'fatturapro' ? 'FPro' : 'F24'}
+                        {inv.source_platform === 'fatturapro' ? 'FPro' : inv.source_platform === 'odoo' ? 'Odoo' : 'F24'}
                       </span>
                     </td>
                     <td className="px-3 py-3 text-sm text-right font-medium text-accent-green">{formatCurrency(inv.amount)}</td>

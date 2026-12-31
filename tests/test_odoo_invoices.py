@@ -1,0 +1,370 @@
+"""Fatture da Odoo (seconda fonte accanto a FatturaPro). Solo dati inventati."""
+from datetime import date, datetime, timedelta
+
+import httpx
+import pytest
+
+from backend.api import sync as sync_mod
+from backend.api import sync_odoo
+from backend.api.sync_odoo import GONE_STREAK, apply_snapshot, fetch_snapshot, fill_contacts, sdi_state_from_odoo
+from backend.connectors.odoo import OdooConnector, OdooError
+from backend.database import Customer, Invoice, SyncState
+from backend.engine.odoo_gate import odoo_read_status, odoo_unverified
+from backend.engine.reminder_email import overdue_invoices, skip_reason
+
+VALID_PIVA = "IT00743110157"      # checksum valido, azienda inventata
+
+
+def _move(mid, name="SAK/2027/00001", total=100.0, residual=100.0, edi="forwarded", partner=7,
+          state="posted", pay="not_paid", origin="S00042", due="2027-02-15", currency="EUR"):
+    return {
+        "id": mid, "name": name, "state": state, "move_type": "out_invoice", "invoice_date": "2027-01-16",
+        "invoice_date_due": due, "amount_total": total, "amount_residual": residual, "payment_state": pay,
+        "invoice_origin": origin, "l10n_it_edi_state": edi,
+        "commercial_partner_id": [partner, "Izakaya Prova SRL"], "currency_id": [1, currency],
+    }
+
+
+def _snap(open_moves=(), others=None, due=None, partners=None, complete=True):
+    return {
+        "open": list(open_moves), "others": others or {}, "due_by_move": due or {},
+        "partners": partners if partners is not None else {
+            7: {"id": 7, "name": "Izakaya Prova SRL", "vat": VALID_PIVA, "phone": "+39 02 000000", "email": "conti@izakaya.example"}},
+        "complete": complete,
+    }
+
+
+def _odoo_rows(session):
+    return session.query(Invoice).filter(Invoice.source_platform == "odoo").order_by(Invoice.id).all()
+
+
+def test_sdi_states_in_recupero_words():
+    assert sdi_state_from_odoo("forwarded") == "consegnata"
+    assert sdi_state_from_odoo("forward_failed") == "mancata_consegna"
+    assert sdi_state_from_odoo("rejected") == "scartata"
+    assert sdi_state_from_odoo("processing") == "sent"
+    assert sdi_state_from_odoo(False) == "not_sent"
+    assert sdi_state_from_odoo("valore_mai_visto") == "sent"      # sconosciuto: non entra
+
+
+def test_a_delivered_invoice_enters_with_its_real_data(test_db_session):
+    s = test_db_session
+    out = apply_snapshot(s, _snap([_move(11, total=244.0, residual=144.0)], due={11: date(2027, 2, 10)}))
+    s.commit()
+    (inv,) = _odoo_rows(s)
+    assert out["created"] == 1
+    assert (inv.invoice_number, inv.source_id, inv.status) == ("SAK/2027/00001", "11", "open")
+    assert (inv.amount, inv.amount_due) == (244.0, 144.0)          # incasso parziale: vale il residuo
+    assert (inv.due_date, inv.due_date_source) == (date(2027, 2, 10), "real")   # la rata aperta più vecchia
+    assert inv.issue_date == date(2027, 1, 16)
+    assert (inv.customer_name_raw, inv.customer_piva_raw) == ("Izakaya Prova SRL", VALID_PIVA)
+    assert (inv.shopify_order_number, inv.shopify_order_id) == ("S00042", "odoo:S00042")
+    assert inv.sdi_state == "consegnata" and inv.doc_id_verified is True
+
+
+def test_what_sdi_has_not_delivered_stays_out_and_is_counted(test_db_session):
+    s = test_db_session
+    out = apply_snapshot(s, _snap([
+        _move(1, name="SAK/2027/00001", edi=False), _move(2, name="SAK/2027/00002", edi="processing"),
+        _move(3, name="SAK/2027/00003", edi="rejected"), _move(4, name="SAK/2027/00004", edi="forward_failed"),
+        _move(5, name="SAK/2027/00005", currency="USD"),
+    ]))
+    s.commit()
+    assert [i.invoice_number for i in _odoo_rows(s)] == ["SAK/2027/00004"]
+    assert (out["skipped_not_sent"], out["skipped_pending"], out["skipped_scartata"], out["skipped_currency"]) == (1, 1, 1, 1)
+    # Rientra da sola quando lo SDI la consegna.
+    apply_snapshot(s, _snap([_move(1, name="SAK/2027/00001", edi="forwarded")]))
+    s.commit()
+    assert {i.invoice_number for i in _odoo_rows(s)} == {"SAK/2027/00001", "SAK/2027/00004"}
+
+
+def test_paid_is_a_fact_read_from_odoo_and_never_touches_fatturapro(test_db_session):
+    s = test_db_session
+    fp = Invoice(invoice_number="2026/00000001/SAK - Fattura", amount=50, amount_due=50, source_platform="fatturapro",
+                 source_id="11", status="open")
+    s.add(fp)
+    apply_snapshot(s, _snap([_move(11, total=100.0, residual=60.0)]))
+    s.commit()
+    out = apply_snapshot(s, _snap([], others={11: _move(11, residual=0.0, pay="paid")}), now=datetime(2027, 2, 1, 9, 0))
+    s.commit()
+    (inv,) = _odoo_rows(s)
+    assert out["paid_detected"] == 1
+    assert (inv.status, inv.amount_due, inv.amount_due_at_paid, inv.paid_at) == ("paid", 0, 60.0, datetime(2027, 2, 1, 9, 0))
+    assert (fp.status, fp.amount_due, fp.missing_streak or 0) == ("open", 50, 0)   # stessa source_id, altra fonte
+
+
+def test_in_payment_counts_as_paid_and_reversed_as_void(test_db_session):
+    s = test_db_session
+    apply_snapshot(s, _snap([_move(1, name="A"), _move(2, name="B")]))
+    s.commit()
+    out = apply_snapshot(s, _snap([], others={
+        1: _move(1, name="A", residual=0.0, pay="in_payment"), 2: _move(2, name="B", residual=0.0, pay="reversed")}))
+    s.commit()
+    a, b = _odoo_rows(s)
+    assert (a.status, b.status) == ("paid", "void")
+    assert b.paid_at is None and "nota di credito" in b.void_reason
+    assert (out["paid_detected"], out["voided"]) == (1, 1)
+
+
+def test_back_to_draft_is_voided_only_at_the_second_reading(test_db_session):
+    s = test_db_session
+    apply_snapshot(s, _snap([_move(1)]))
+    s.commit()
+    draft = {1: _move(1, state="draft", residual=100.0)}
+    out = apply_snapshot(s, _snap([], others=draft))
+    s.commit()
+    (inv,) = _odoo_rows(s)
+    assert (inv.status, inv.missing_streak, out["awaiting_confirmation"]) == ("open", 1, 1)
+    # Riconfermata dopo la correzione: tutto come prima.
+    apply_snapshot(s, _snap([_move(1, residual=90.0)]))
+    s.commit()
+    assert (inv.status, inv.missing_streak, inv.amount_due) == ("open", 0, 90.0)
+    for _ in range(GONE_STREAK):
+        apply_snapshot(s, _snap([], others=draft))
+        s.commit()
+    assert inv.status == "void" and inv.paid_at is None
+    # Cancellata del tutto da Odoo: stessa prudenza.
+    apply_snapshot(s, _snap([_move(2, name="SAK/2027/00002")]))
+    s.commit()
+    apply_snapshot(s, _snap([]))
+    s.commit()
+    gone = s.query(Invoice).filter(Invoice.source_id == "2", Invoice.source_platform == "odoo").one()
+    assert (gone.status, gone.missing_streak) == ("open", 1)
+
+
+def test_an_incomplete_reading_closes_nothing(test_db_session):
+    s = test_db_session
+    apply_snapshot(s, _snap([_move(1)]))
+    s.commit()
+    out = apply_snapshot(s, _snap([], others={1: _move(1, residual=0.0, pay="paid")}, complete=False))
+    s.commit()
+    (inv,) = _odoo_rows(s)
+    assert (inv.status, inv.missing_streak or 0, out["paid_detected"], out["voided"]) == ("open", 0, 0, 0)
+
+
+def test_still_open_in_odoo_but_out_of_the_list_is_left_alone(test_db_session):
+    s = test_db_session
+    apply_snapshot(s, _snap([_move(1)]))
+    s.commit()
+    for _ in range(3):
+        apply_snapshot(s, _snap([], others={1: _move(1, residual=100.0)}))
+        s.commit()
+    (inv,) = _odoo_rows(s)
+    assert (inv.status, inv.amount_due, inv.missing_streak or 0) == ("open", 100.0, 0)
+
+
+def test_a_paid_invoice_that_odoo_reopens_is_open_again(test_db_session):
+    s = test_db_session
+    apply_snapshot(s, _snap([_move(1)]))
+    s.commit()
+    apply_snapshot(s, _snap([], others={1: _move(1, residual=0.0, pay="paid")}))
+    s.commit()
+    out = apply_snapshot(s, _snap([_move(1, residual=100.0)]))
+    s.commit()
+    (inv,) = _odoo_rows(s)
+    assert (inv.status, inv.amount_due, inv.paid_at, inv.amount_due_at_paid, out["reopened"]) == ("open", 100.0, None, None, 1)
+
+
+def test_existing_invoice_rejected_by_sdi_is_voided_and_comes_back_when_delivered(test_db_session):
+    s = test_db_session
+    apply_snapshot(s, _snap([_move(1)]))
+    s.commit()
+    apply_snapshot(s, _snap([_move(1, edi="rejected")]))
+    s.commit()
+    (inv,) = _odoo_rows(s)
+    assert (inv.status, inv.sdi_state) == ("void", "scartata")
+    out = apply_snapshot(s, _snap([_move(1, edi="forwarded")]))
+    s.commit()
+    assert (inv.status, inv.amount_due, out["reactivated"]) == ("open", 100.0, 1)
+
+
+def test_contacts_are_filled_only_on_the_same_valid_vat(test_db_session):
+    s = test_db_session
+    same = Customer(ragione_sociale="Izakaya Prova SRL", partita_iva="00743110157")
+    other = Customer(ragione_sociale="Izakaya Prova", partita_iva=None)
+    s.add_all([same, other])
+    s.flush()
+    snap = _snap([_move(1, name="A"), _move(2, name="B")])
+    apply_snapshot(s, snap)
+    s.flush()
+    a, b = _odoo_rows(s)
+    a.customer_id, b.customer_id = same.id, other.id
+    s.flush()
+    assert fill_contacts(s, snap) == 1
+    assert (same.phone, same.email) == ("+39 02 000000", "conti@izakaya.example")
+    assert (other.phone, other.email) == (None, None)
+
+
+# ── Connettore ────────────────────────────────────────────────────────
+
+class _Cfg:
+    ODOO_URL = "https://prova.odoo.example"
+    ODOO_DB = "prova"
+    ODOO_API_KEY = "chiave-segreta-di-prova"
+    ODOO_INVOICE_JOURNALS = "SAK"
+    REMINDER_FOLLOWUP_MAX_SYNC_AGE_HOURS = "3"
+
+
+def _client(handler):
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_connector_only_reads_and_never_shows_the_key(monkeypatch):
+    monkeypatch.setattr("backend.connectors.odoo.time.sleep", lambda *_: None)
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(403, json={"name": "odoo.exceptions.AccessError", "message": "riga di Mario Rossi chiave-segreta-di-prova"})
+
+    conn = OdooConnector(cfg=_Cfg, client=_client(handler))
+    for method in ("write", "create", "unlink", "web_save", "action_post", "read"):
+        with pytest.raises(OdooError):
+            conn._call("account.move", method, {})
+    assert calls == []                                   # nessuna richiesta partita
+    with pytest.raises(OdooError) as err:
+        conn.search_count("account.move", [])
+    assert "chiave-segreta-di-prova" not in str(err.value) and "Mario" not in str(err.value)
+    assert "AccessError" in str(err.value) and len(calls) == 1
+    assert calls[0].headers["authorization"] == "bearer chiave-segreta-di-prova"
+    assert calls[0].headers["x-odoo-database"] == "prova"
+    assert str(calls[0].url) == "https://prova.odoo.example/json/2/account.move/search_count"
+
+
+def test_search_all_pages_and_says_when_the_reading_is_not_complete(monkeypatch):
+    monkeypatch.setattr("backend.connectors.odoo.PAGE_SIZE", 2)
+    import json
+    total = {"n": 3}
+
+    def handler(request):
+        body = json.loads(request.content)
+        if request.url.path.endswith("search_count"):
+            return httpx.Response(200, json=total["n"])
+        rows = [{"id": i} for i in (1, 2, 3)]
+        return httpx.Response(200, json=rows[body["offset"]:body["offset"] + body["limit"]])
+
+    conn = OdooConnector(cfg=_Cfg, client=_client(handler))
+    assert conn.search_all("account.move", [], ["name"]) == ([{"id": 1}, {"id": 2}, {"id": 3}], True)
+    total["n"] = 4                                       # una riga nata a metà lettura
+    assert conn.search_all("account.move", [], ["name"])[1] is False
+
+
+def test_network_error_is_retried_once_then_reported_without_details(monkeypatch):
+    monkeypatch.setattr("backend.connectors.odoo.time.sleep", lambda *_: None)
+    n = {"calls": 0}
+
+    def handler(request):
+        n["calls"] += 1
+        raise httpx.ConnectError("boom chiave-segreta-di-prova")
+
+    with pytest.raises(OdooError) as err:
+        OdooConnector(cfg=_Cfg, client=_client(handler)).search_count("account.move", [])
+    assert n["calls"] == 2 and "chiave" not in str(err.value)
+
+
+class _FakeOdoo:
+    """Risponde a search_all come Odoo, da tre elenchi inventati."""
+
+    def __init__(self, moves, lines=(), partners=(), complete=True, fail=False):
+        self.moves, self.lines, self.partners, self.complete, self.fail = list(moves), list(lines), list(partners), complete, fail
+        self.asked = []
+
+    def search_all(self, model, domain, fields, context=None):
+        if self.fail:
+            raise OdooError(503, "richiesta rifiutata")
+        self.asked.append((model, domain, context))
+        cond = {c[0]: c for c in domain}
+        if model == "account.move" and "id" in cond:
+            return [m for m in self.moves if m["id"] in cond["id"][2]], self.complete
+        if model == "account.move":
+            return [m for m in self.moves if m["state"] == "posted" and m["amount_residual"] > 0], self.complete
+        if model == "account.move.line":
+            return [ln for ln in self.lines if ln["move_id"][0] in cond["move_id"][2]], self.complete
+        return [p for p in self.partners if p["id"] in cond["id"][2]], self.complete
+
+    def close(self):
+        pass
+
+
+def test_fetch_takes_the_oldest_open_instalment_and_rereads_what_left_the_list():
+    fake = _FakeOdoo(
+        [_move(1), _move(2, name="B", residual=0.0, pay="paid")],
+        lines=[{"move_id": [1, "x"], "date_maturity": "2027-03-31", "amount_residual": 50.0},
+               {"move_id": [1, "x"], "date_maturity": "2027-02-28", "amount_residual": 50.0}],
+        partners=[{"id": 7, "name": "Izakaya Prova SRL", "vat": VALID_PIVA, "phone": False, "email": False}],
+    )
+    snap = fetch_snapshot(fake, ["SAK"], known_ids=[1, 2])
+    assert [m["id"] for m in snap["open"]] == [1] and list(snap["others"]) == [2]
+    assert snap["due_by_move"] == {1: date(2027, 2, 28)} and snap["complete"] is True
+    first = fake.asked[0][1]
+    assert ["journal_id.code", "in", ["SAK"]] in first and ["state", "=", "posted"] in first
+    assert ["move_type", "=", "out_invoice"] in first and ["amount_residual", ">", 0] in first
+    assert fake.asked[-2][2] == {"active_test": False}          # la scheda archiviata resta leggibile
+
+
+# ── Il passo del sync e la protezione delle email ─────────────────────
+
+def _run(monkeypatch, session, fake, cfg=_Cfg):
+    monkeypatch.setattr(sync_mod, "get_session_direct", lambda: session)
+    monkeypatch.setattr("backend.database.get_session_direct", lambda: session)
+    monkeypatch.setattr(session, "close", lambda: None)
+    return sync_odoo.sync_odoo_invoices_task(connector=fake, cfg=cfg)
+
+
+def test_the_step_records_its_outcome_and_never_raises(monkeypatch, test_db_session):
+    s = test_db_session
+    res = _run(monkeypatch, s, _FakeOdoo([_move(1)], partners=[{"id": 7, "name": "Izakaya Prova SRL", "vat": VALID_PIVA}]))
+    assert (res["success"], res["partial"], res["created"], res["open_in_odoo"]) == (True, False, 1, 1)
+    state = s.query(SyncState).filter(SyncState.key == "invoices_odoo").one()
+    assert state.result["success"] is True and odoo_read_status(s, cfg=_Cfg)["ok"] is True
+
+    res = _run(monkeypatch, s, _FakeOdoo([], fail=True))
+    assert res["success"] is False and "503" in res["error"]
+    assert [i.status for i in _odoo_rows(s)] == ["open"]        # un errore non chiude nulla
+    assert odoo_read_status(s, cfg=_Cfg)["ok"] is False
+
+    class NoKey(_Cfg):
+        ODOO_API_KEY = ""
+    res = _run(monkeypatch, s, _FakeOdoo([_move(1)]), cfg=NoKey)
+    assert (res["configured"], res["success"]) == (False, False)
+
+
+def test_days_overdue_are_right_as_soon_as_the_invoice_enters(monkeypatch, test_db_session):
+    s = test_db_session
+    past = (date.today() - timedelta(days=4)).isoformat()
+    _run(monkeypatch, s, _FakeOdoo([_move(1, due=past)], partners=[{"id": 7, "name": "Izakaya Prova SRL", "vat": VALID_PIVA}]))
+    assert _odoo_rows(s)[0].days_overdue == 4
+
+
+def _state(session, minutes_ago=5, **result):
+    session.query(SyncState).filter(SyncState.key == "invoices_odoo").delete()
+    session.add(SyncState(key="invoices_odoo", last_sync=datetime.utcnow() - timedelta(minutes=minutes_ago),
+                          result={"success": True, "partial": False, **result}))
+    session.commit()
+
+
+def test_automatic_emails_skip_an_odoo_invoice_unless_odoo_was_just_read(test_db_session):
+    s = test_db_session
+    c = Customer(ragione_sociale="Izakaya Prova SRL", partita_iva="00743110157", email="conti@izakaya.example")
+    s.add(c)
+    s.flush()
+    common = dict(amount=100, amount_due=100, customer_id=c.id, status="open", due_date=date.today() - timedelta(days=3),
+                  due_date_source="real", days_overdue=3, customer_name_raw="Izakaya Prova SRL",
+                  customer_piva_raw="00743110157", audit_reviewed_at=datetime.utcnow())
+    odoo = Invoice(invoice_number="SAK/2027/00001", source_platform="odoo", source_id="1", **common)
+    fp = Invoice(invoice_number="2026/00000001/SAK - Fattura", source_platform="fatturapro", source_id="9", **common)
+    s.add_all([odoo, fp])
+    s.commit()
+
+    assert skip_reason(fp, c) is None                    # FatturaPro: nulla cambia
+    assert skip_reason(odoo, c) == "odoo_non_letto"      # mai letto
+    assert [i.id for i in overdue_invoices(s, c.id)] == [fp.id]
+    _state(s)
+    assert skip_reason(odoo, c) is None and odoo_unverified(odoo) is False
+    assert {i.id for i in overdue_invoices(s, c.id)} == {fp.id, odoo.id}
+    for bad in (dict(success=False), dict(partial=True)):
+        _state(s, **bad)
+        assert skip_reason(odoo, c) == "odoo_non_letto"
+    _state(s, minutes_ago=4 * 60)                        # riuscita ma vecchia
+    assert skip_reason(odoo, c) == "odoo_non_letto"
+    assert odoo_unverified(Invoice(invoice_number="x", amount=1, amount_due=1, source_platform="odoo")) is True

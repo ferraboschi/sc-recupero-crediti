@@ -23,6 +23,14 @@ class Config:
     FATTURAPRO_USERNAME = os.getenv("FATTURAPRO_USERNAME", "")
     FATTURAPRO_PASSWORD = os.getenv("FATTURAPRO_PASSWORD", "")
 
+    # Odoo (sola lettura): le fatture B2B nuove dal 1/1/2027. Senza URL e
+    # chiave il passo Odoo del sync non fa nulla e lo dice in Sistema.
+    ODOO_URL = os.getenv("ODOO_URL", "").strip().rstrip("/")
+    ODOO_DB = os.getenv("ODOO_DB", "").strip()
+    ODOO_API_KEY = os.getenv("ODOO_API_KEY", "").strip()
+    # Codici dei registri di vendita di Odoo da cui leggere le fatture.
+    ODOO_INVOICE_JOURNALS = os.getenv("ODOO_INVOICE_JOURNALS", "SAK")
+
     # Shopify
     SHOPIFY_STORE_URL = os.getenv("SHOPIFY_STORE_URL", "")
     SHOPIFY_ACCESS_TOKEN = os.getenv("SHOPIFY_ACCESS_TOKEN", "")
