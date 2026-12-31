@@ -407,12 +407,22 @@ def get_system_status():
                     f"{n} fatture di Odoo non entrano in Recupero: in Odoo non risultano trasmesse allo SDI"
                 ),
             })
-        if int(odoo_res.get("gone_guard") or 0):
+        if int(odoo_res.get("gone_unconfirmed") or 0):
             alerts.append({
                 "level": "error",
                 "component": "odoo",
-                "message": f"Odoo non restituisce più {odoo_res['gone_guard']} fatture che Recupero conosce: nessuna è stata toccata. "
-                           "Controllare permessi e database della chiave Odoo",
+                "message": f"Odoo non restituisce più nessuna delle fatture che Recupero conosce ({odoo_res['gone_unconfirmed']}): "
+                           "restano aperte «in verifica» e fuori dalle email. Controllare permessi e database della chiave Odoo; "
+                           "se sono state davvero cancellate in Odoo, chiuderle a mano dalla scheda cliente",
+            })
+        if int(odoo_res.get("before_cutoff") or 0):
+            n = int(odoo_res["before_cutoff"])
+            alerts.append({
+                "level": "warning",
+                "component": "odoo",
+                "message": f"{n} fattur{'a aperta' if n == 1 else 'e aperte'} in Odoo con data precedente al "
+                           f"{odoo_res.get('invoices_from')}: non entra{'' if n == 1 else 'no'} in Recupero "
+                           "(le fatture di prima si seguono su FatturaPro)",
             })
         if odoo_waiting["scartata"]:
             n = odoo_waiting["scartata"]

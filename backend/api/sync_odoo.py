@@ -27,9 +27,12 @@ LE REGOLE, per una fattura di Odoo:
   credito = annullata, non incassata. Tornata in bozza, annullata o non più
   esistente = annullata, ma solo alla SECONDA lettura consecutiva (una
   fattura riaperta per una correzione torna confermata dopo pochi minuti);
-  nel frattempo nessuna email la cita. Se a «non esistere più» sono molte
-  insieme, è il collegamento ad avere un problema (permessi, database
-  sbagliato), non le fatture: non si decide nulla e lo si segnala.
+  nel frattempo nessuna email la cita. Una fattura che Odoo non restituisce
+  PIÙ DEL TUTTO si annulla solo se nella stessa lettura Odoo ha restituito
+  almeno un'altra fattura che conosciamo (prova che il collegamento vede
+  ancora le nostre fatture); altrimenti è il collegamento ad avere un
+  problema (permessi, database sbagliato): resta «in verifica», fuori dalle
+  email, e Sistema lo segnala finché una persona non guarda.
 - CONTATTI. Telefono ed email dei clienti NON si prendono da Odoo: restano
   quelli che Recupero ha già (decisione da prendere con l'owner).
 - NEL DUBBIO NIENTE. Con una lettura incompleta o fallita non si chiude e non
@@ -57,11 +60,6 @@ STATE_KEY = "invoices_odoo"
 # Letture consecutive complete prima di annullare una fattura che in Odoo non
 # è più confermata (bozza, annullata, cancellata).
 GONE_STREAK = 2
-# Guardia: se le fatture note che Odoo non restituisce più sono più di queste
-# E più di questa quota delle note aperte, non è credibile che siano state
-# tutte cancellate: nessuna decisione, si segnala.
-GONE_GUARD_ABS = 2
-GONE_GUARD_SHARE = 0.2
 # Un riferimento d'ordine si mostra solo se è UNO e semplice («S00042»).
 _ORDER_RE = re.compile(r"^[A-Za-z0-9/_\-]{1,24}$")
 # Prefisso dell'ordine di Odoo nel campo d'aggancio ordini: la riga è già
@@ -144,6 +142,17 @@ def _chunks(items: List[int], size: int = 200) -> Iterable[List[int]]:
 
 # ── Lettura ───────────────────────────────────────────────────────────
 
+def _oldest_due(lines: List[dict], due_by_move: Dict[int, date]) -> None:
+    """La rata ancora aperta più vecchia di ogni fattura."""
+    for line in lines:
+        mid, due = _m2o_id(line.get("move_id")), _to_date(line.get("date_maturity"))
+        residual = _money(line.get("amount_residual"))
+        if mid is None or due is None or residual is None or residual <= 0:
+            continue
+        if mid not in due_by_move or due < due_by_move[mid]:
+            due_by_move[mid] = due
+
+
 def fetch_snapshot(connector, codes: List[str], known_ids: Iterable[int], since: Optional[date] = None) -> Dict[str, Any]:
     """Ciò che serve di Odoo, in una fotografia: le fatture aperte, la rata
     aperta più vecchia di ciascuna, le schede dei clienti e lo stato ATTUALE
@@ -166,13 +175,7 @@ def fetch_snapshot(connector, codes: List[str], known_ids: Iterable[int], since:
             ["reconciled", "=", False],
         ], ["move_id", "date_maturity", "amount_residual"])
         complete = complete and ok
-        for line in lines:
-            mid, due = _m2o_id(line.get("move_id")), _to_date(line.get("date_maturity"))
-            residual = _money(line.get("amount_residual"))
-            if mid is None or due is None or residual is None or residual <= 0:
-                continue
-            if mid not in due_by_move or due < due_by_move[mid]:
-                due_by_move[mid] = due
+        _oldest_due(lines, due_by_move)
 
     partner_ids = sorted({pid for pid in (_m2o_id(m.get("commercial_partner_id")) for m in open_moves) if pid})
     partners: Dict[int, dict] = {}
@@ -194,8 +197,24 @@ def fetch_snapshot(connector, codes: List[str], known_ids: Iterable[int], since:
         for row in rows:
             others[row["id"]] = row
 
+    still_open = [mid for mid, row in others.items()
+                  if row.get("state") == "posted" and (_money(row.get("amount_residual")) or 0) > 0]
+    for chunk in _chunks(sorted(still_open)):
+        lines, ok = connector.search_all("account.move.line", [
+            ["move_id", "in", chunk], ["account_type", "=", "asset_receivable"],
+            ["reconciled", "=", False],
+        ], ["move_id", "date_maturity", "amount_residual"])
+        complete = complete and ok
+        _oldest_due(lines, due_by_move)
+
+    # Fatture aperte dello stesso registro con data PRIMA dell'inizio: non
+    # entrano (vivono su FatturaPro) ma si contano, mai in silenzio.
+    before_cutoff = None
+    if since is not None:
+        before_cutoff = connector.search_count("account.move", domain[:4] + [["invoice_date", "<", since.isoformat()]])
+
     return {"open": open_moves, "due_by_move": due_by_move, "partners": partners,
-            "others": others, "complete": complete}
+            "others": others, "complete": complete, "before_cutoff": before_cutoff}
 
 
 # ── Applicazione (nessuna rete: solo la fotografia e il database) ─────
@@ -215,6 +234,9 @@ def _mark_paid(inv: Invoice, now: datetime) -> None:
 
 
 def _fill_from_move(inv: Invoice, move: dict, snap: Dict[str, Any]) -> None:
+    """I dati di Odoo sulla riga. La scadenza è la rata aperta più vecchia;
+    la «scadenza della fattura» di Odoo (che con più rate non è la prima) vale
+    solo per una riga che non ne ha ancora una."""
     total, residual = _money(move.get("amount_total")), _money(move.get("amount_residual"))
     if total is not None:
         inv.amount = total
@@ -225,7 +247,9 @@ def _fill_from_move(inv: Invoice, move: dict, snap: Dict[str, Any]) -> None:
     issue = _to_date(move.get("invoice_date"))
     if issue:
         inv.issue_date = issue
-    due = (snap.get("due_by_move") or {}).get(move["id"]) or _to_date(move.get("invoice_date_due"))
+    due = (snap.get("due_by_move") or {}).get(move["id"])
+    if due is None and inv.due_date is None:
+        due = _to_date(move.get("invoice_date_due"))
     if due:
         inv.due_date = due
         inv.due_date_source = "real"
@@ -255,12 +279,16 @@ def apply_snapshot(session, snap: Dict[str, Any], now: Optional[datetime] = None
         "open_in_odoo": len(snap.get("open") or []),
     }
     out["duplicates_voided"] = 0
-    out["gone_guard"] = 0
+    out["gone_unconfirmed"] = 0
+    out["before_cutoff"] = snap.get("before_cutoff")
     by_source: Dict[str, Invoice] = {}
     for row in session.query(Invoice).filter(Invoice.source_platform == SOURCE).order_by(Invoice.id.asc()).all():
         if not row.source_id:
             continue
         first = by_source.setdefault(str(row.source_id), row)
+        if first is not row and first.status == "void" and row.status != "void":
+            by_source[str(row.source_id)] = row      # vale la prima riga NON annullata
+            continue
         if first is not row and row.status not in ("paid", "void"):
             # La stessa fattura di Odoo due volte: vale la prima riga, l'altra
             # non deve restare un credito aperto che nessuno aggiorna.
@@ -330,16 +358,16 @@ def apply_snapshot(session, snap: Dict[str, Any], now: Optional[datetime] = None
     if complete:
         others = snap.get("others") or {}
         pending = [(key, inv) for key, inv in by_source.items() if key not in seen and inv.status not in ("paid", "void")]
-        known_open = sum(1 for inv in by_source.values() if inv.status not in ("paid", "void"))
-        gone = sum(1 for key, _ in pending if not (key.isdigit() and int(key) in others))
-        guard = gone > GONE_GUARD_ABS and gone > known_open * GONE_GUARD_SHARE
-        if guard:
-            out["gone_guard"] = gone
-            logger.warning("Odoo: %s fatture note non più restituite — nessuna decisione in questo giro", gone)
+        # Odoo ci mostra ancora almeno una delle fatture che conosciamo? Se
+        # no, una fattura «non più esistente» non è un fatto: è il collegamento.
+        sees_ours = bool(seen & set(by_source)) or any(key.isdigit() and int(key) in others for key in by_source)
         for key, inv in pending:
             move = others.get(int(key)) if key.isdigit() else None
             if move is None:
-                if guard:
+                if not sees_ours:
+                    # In verifica: fuori dalle email, mai annullata da sola.
+                    inv.missing_streak = max(inv.missing_streak or 0, 1)
+                    out["gone_unconfirmed"] += 1
                     continue
             else:
                 state = move.get("state")
@@ -347,6 +375,10 @@ def apply_snapshot(session, snap: Dict[str, Any], now: Optional[datetime] = None
                 if state == "posted" and move.get("move_type") == "out_invoice":
                     if residual is None:
                         out["skipped_unreadable"] += 1      # non leggibile: nessuna decisione
+                        continue
+                    if sdi_state_from_odoo(move.get("l10n_it_edi_state")) == "scartata":
+                        if _void_invoice(session, inv, "scartata dallo SDI (Odoo)", "scartata"):
+                            out["voided"] += 1
                         continue
                     if residual > 0:
                         # Confermata e ancora aperta ma fuori dall'elenco (registro

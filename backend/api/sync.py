@@ -2331,10 +2331,12 @@ def _reconcile_incassi_task() -> dict:
 async def sync_invoices(background_tasks: BackgroundTasks):
     """Trigger manual sync of invoices from FatturaPro."""
     def _both():
-        res = _sync_invoices_task()
-        from backend.api.sync_odoo import sync_odoo_invoices_task
-        sync_odoo_invoices_task()
-        return res
+        try:
+            return _sync_invoices_task()
+        finally:
+            # Odoo si legge comunque, anche se FatturaPro ha avuto un problema.
+            from backend.api.sync_odoo import sync_odoo_invoices_task
+            sync_odoo_invoices_task()
 
     background_tasks.add_task(_locked_task(_both))
     return {

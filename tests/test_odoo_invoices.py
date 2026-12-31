@@ -200,26 +200,46 @@ def test_out_of_list_but_open_is_refreshed_with_todays_amount(test_db_session):
     s.commit()
     (inv,) = _odoo_rows(s)
     inv.missing_streak = 1
-    apply_snapshot(s, _snap([], others={1: _move(1, residual=40.0, due="2027-03-01")}))
+    apply_snapshot(s, _snap([], others={1: _move(1, residual=40.0)}, due={1: date(2027, 3, 1)}))
     s.commit()
     assert (inv.status, inv.amount_due, inv.due_date, inv.missing_streak) == ("open", 40.0, date(2027, 3, 1), 0)
 
 
-def test_many_invoices_gone_at_once_is_a_connection_problem_not_a_fact(test_db_session):
+def test_when_odoo_shows_none_of_our_invoices_nothing_is_voided_and_nothing_is_emailed(test_db_session):
+    """Chiave senza permessi o database sbagliato: Odoo risponde «completo» ma
+    vuoto. Non è un fatto sulle fatture: restano aperte, in verifica."""
     s = test_db_session
-    apply_snapshot(s, _snap([_move(i, name=f"SAK/2027/{i:05d}") for i in range(1, 6)]))
+    apply_snapshot(s, _snap([_move(i, name=f"SAK/2027/{i:05d}") for i in (1, 2)]))
     s.commit()
-    for _ in range(GONE_STREAK + 1):
-        out = apply_snapshot(s, _snap([]))        # Odoo «completo» ma non restituisce più nulla
+    for _ in range(GONE_STREAK + 2):
+        out = apply_snapshot(s, _snap([]))
         s.commit()
-    assert out["gone_guard"] == 5 and out["voided"] == 0
-    assert {(i.status, i.missing_streak or 0) for i in _odoo_rows(s)} == {("open", 0)}
-    # Una sola che sparisce davvero segue la regola delle due letture.
-    rest = [_move(i, name=f"SAK/2027/{i:05d}") for i in range(2, 6)]
+    rows = _odoo_rows(s)
+    assert (out["gone_unconfirmed"], out["voided"]) == (2, 0)
+    assert {(i.status, i.missing_streak) for i in rows} == {("open", 1)}
+    assert all(odoo_unconfirmed(i) for i in rows)             # fuori da ogni email
+    # Il collegamento torna: tutto come prima.
+    apply_snapshot(s, _snap([_move(i, name=f"SAK/2027/{i:05d}") for i in (1, 2)]))
+    s.commit()
+    assert {(i.status, i.missing_streak) for i in rows} == {("open", 0)}
+    # Una sola che sparisce mentre l'altra si vede ancora: è un fatto, alla seconda lettura.
     for _ in range(GONE_STREAK):
-        out = apply_snapshot(s, _snap(rest))
+        out = apply_snapshot(s, _snap([_move(2, name="SAK/2027/00002")]))
         s.commit()
-    assert [i.status for i in _odoo_rows(s)] == ["void", "open", "open", "open", "open"]
+    assert [i.status for i in rows] == ["void", "open"] and out["gone_unconfirmed"] == 0
+
+
+def test_refresh_out_of_list_keeps_the_first_instalment_and_obeys_sdi(test_db_session):
+    s = test_db_session
+    apply_snapshot(s, _snap([_move(1, name="A"), _move(2, name="B")], due={1: date(2027, 1, 31), 2: date(2027, 1, 31)}))
+    s.commit()
+    a, b = _odoo_rows(s)
+    # Riletta a parte senza rate: la «scadenza della fattura» (ultima rata) non sposta quella vera.
+    apply_snapshot(s, _snap([], others={1: _move(1, name="A", residual=70.0, due="2027-03-31"),
+                                        2: _move(2, name="B", edi="rejected")}))
+    s.commit()
+    assert (a.amount_due, a.due_date) == (70.0, date(2027, 1, 31))
+    assert (b.status, b.sdi_state) == ("void", "scartata")
 
 
 def test_a_double_row_of_the_same_odoo_invoice_does_not_stay_open(test_db_session):
@@ -231,6 +251,13 @@ def test_a_double_row_of_the_same_odoo_invoice_does_not_stay_open(test_db_sessio
     s.commit()
     first, second = _odoo_rows(s)
     assert (first.status, second.status, out["duplicates_voided"]) == ("paid", "void", 1)
+    # Se la prima è già annullata, vale quella viva.
+    s.add(Invoice(invoice_number="B", amount=50, amount_due=0, source_platform="odoo", source_id="2", status="void"))
+    s.add(Invoice(invoice_number="B", amount=50, amount_due=50, source_platform="odoo", source_id="2", status="open"))
+    s.commit()
+    out = apply_snapshot(s, _snap([], others={1: _move(1, residual=0.0, pay="paid"), 2: _move(2, name="B", residual=0.0, pay="paid")}))
+    s.commit()
+    assert [i.status for i in _odoo_rows(s)][2:] == ["void", "paid"] and out["paid_detected"] == 1
 
 
 def test_an_unreadable_row_in_the_list_is_never_taken_for_gone(test_db_session):
@@ -348,6 +375,10 @@ class _FakeOdoo:
             return [ln for ln in self.lines if ln["move_id"][0] in cond["move_id"][2]], self.complete
         return [p for p in self.partners if p["id"] in cond["id"][2]], self.complete
 
+    def search_count(self, model, domain):
+        self.counted = domain
+        return 0
+
     def close(self):
         pass
 
@@ -366,6 +397,7 @@ def test_fetch_takes_the_oldest_open_instalment_and_rereads_what_left_the_list()
     assert ["journal_id.code", "in", ["SAK"]] in first and ["state", "=", "posted"] in first
     assert ["move_type", "=", "out_invoice"] in first and ["amount_residual", ">", 0] in first
     assert ["invoice_date", ">=", "2027-01-01"] in first          # le vecchie vivono su FatturaPro
+    assert ["invoice_date", "<", "2027-01-01"] in fake.counted and snap["before_cutoff"] == 0   # ma si contano
     assert fake.asked[-2][2] == {"active_test": False}          # la scheda archiviata resta leggibile
 
 
@@ -450,3 +482,21 @@ def test_automatic_emails_skip_an_odoo_invoice_unless_odoo_was_just_read(test_db
     s.commit()
     assert skip_reason(fp, c) == "forse_pagata" and [i.id for i in overdue_invoices(s, c.id)] == [fp.id]
     assert odoo_unverified(Invoice(invoice_number="x", amount=1, amount_due=1, source_platform="odoo")) is True
+
+
+def test_aggiorna_incassi_adesso_reads_odoo_too(monkeypatch):
+    monkeypatch.setattr(sync_mod, "_sync_invoices_task", lambda: {"fatturapro": {"paid_detected": 1}})
+    answers = iter([{"configured": True, "success": True, "paid_detected": 2},
+                    {"configured": True, "success": False, "error": "Odoo 503"},
+                    {"configured": False, "success": False}])
+    monkeypatch.setattr(sync_odoo, "sync_odoo_invoices_task", lambda: next(answers))
+    assert sync_mod._reconcile_incassi_task()["marked_paid"] == 4          # 1 + 1 (due passaggi) + 2 da Odoo
+    res = sync_mod._reconcile_incassi_task()
+    assert res["marked_paid"] == 2 and "Odoo non letto" in res["message"]
+    res = sync_mod._reconcile_incassi_task()                               # Odoo non collegato: come prima
+    assert res["marked_paid"] == 2 and "Odoo" not in res["message"]
+
+    def boom():
+        raise RuntimeError("x")
+    monkeypatch.setattr(sync_odoo, "sync_odoo_invoices_task", boom)
+    assert "Odoo non letto" in sync_mod._reconcile_incassi_task()["message"]   # mai un errore verso l'operatore
