@@ -411,9 +411,9 @@ def get_system_status():
             alerts.append({
                 "level": "error",
                 "component": "odoo",
-                "message": f"Odoo non restituisce più nessuna delle fatture che Recupero conosce ({odoo_res['gone_unconfirmed']}): "
-                           "restano aperte «in verifica» e fuori dalle email. Controllare permessi e database della chiave Odoo; "
-                           "se sono state davvero cancellate in Odoo, chiuderle a mano dalla scheda cliente",
+                "message": f"Odoo non restituisce più {odoo_res['gone_unconfirmed']} fattur{'a' if int(odoo_res['gone_unconfirmed']) == 1 else 'e'} "
+                           "che Recupero conosce: resta «in verifica», aperta e fuori dalle email. Controllare permessi e database "
+                           "della chiave Odoo; se in Odoo è stata davvero cancellata, cambiarle stato a mano in Posizioni",
             })
         if int(odoo_res.get("before_cutoff") or 0):
             n = int(odoo_res["before_cutoff"])

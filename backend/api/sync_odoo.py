@@ -28,11 +28,10 @@ LE REGOLE, per una fattura di Odoo:
   esistente = annullata, ma solo alla SECONDA lettura consecutiva (una
   fattura riaperta per una correzione torna confermata dopo pochi minuti);
   nel frattempo nessuna email la cita. Una fattura che Odoo non restituisce
-  PIÙ DEL TUTTO si annulla solo se nella stessa lettura Odoo ha restituito
-  almeno un'altra fattura che conosciamo (prova che il collegamento vede
-  ancora le nostre fatture); altrimenti è il collegamento ad avere un
-  problema (permessi, database sbagliato): resta «in verifica», fuori dalle
-  email, e Sistema lo segnala finché una persona non guarda.
+  PIÙ DEL TUTTO non si annulla mai da sola: da qui non si distingue una
+  fattura cancellata da una chiave che ha perso i permessi o punta al
+  database sbagliato. Resta «in verifica», fuori dalle email, e Sistema lo
+  segnala finché una persona non guarda (e, se serve, la chiude a mano).
 - CONTATTI. Telefono ed email dei clienti NON si prendono da Odoo: restano
   quelli che Recupero ha già (decisione da prendere con l'owner).
 - NEL DUBBIO NIENTE. Con una lettura incompleta o fallita non si chiude e non
@@ -248,7 +247,7 @@ def _fill_from_move(inv: Invoice, move: dict, snap: Dict[str, Any]) -> None:
     if issue:
         inv.issue_date = issue
     due = (snap.get("due_by_move") or {}).get(move["id"])
-    if due is None and inv.due_date is None:
+    if due is None and (inv.due_date is None or (inv.due_date_source or "assumed") != "real"):
         due = _to_date(move.get("invoice_date_due"))
     if due:
         inv.due_date = due
@@ -358,17 +357,16 @@ def apply_snapshot(session, snap: Dict[str, Any], now: Optional[datetime] = None
     if complete:
         others = snap.get("others") or {}
         pending = [(key, inv) for key, inv in by_source.items() if key not in seen and inv.status not in ("paid", "void")]
-        # Odoo ci mostra ancora almeno una delle fatture che conosciamo? Se
-        # no, una fattura «non più esistente» non è un fatto: è il collegamento.
-        sees_ours = bool(seen & set(by_source)) or any(key.isdigit() and int(key) in others for key in by_source)
         for key, inv in pending:
             move = others.get(int(key)) if key.isdigit() else None
             if move is None:
-                if not sees_ours:
-                    # In verifica: fuori dalle email, mai annullata da sola.
-                    inv.missing_streak = max(inv.missing_streak or 0, 1)
-                    out["gone_unconfirmed"] += 1
-                    continue
+                # Odoo non la restituisce più del tutto. Da qui non si può
+                # distinguere una fattura cancellata da una chiave che ha perso
+                # i permessi: resta «in verifica» (fuori dalle email), MAI
+                # annullata da sola. Decide una persona; Sistema lo segnala.
+                inv.missing_streak = max(inv.missing_streak or 0, 1)
+                out["gone_unconfirmed"] += 1
+                continue
             else:
                 state = move.get("state")
                 residual = _money(move.get("amount_residual"))
@@ -376,7 +374,7 @@ def apply_snapshot(session, snap: Dict[str, Any], now: Optional[datetime] = None
                     if residual is None:
                         out["skipped_unreadable"] += 1      # non leggibile: nessuna decisione
                         continue
-                    if sdi_state_from_odoo(move.get("l10n_it_edi_state")) == "scartata":
+                    if residual > 0 and sdi_state_from_odoo(move.get("l10n_it_edi_state")) == "scartata":
                         if _void_invoice(session, inv, "scartata dallo SDI (Odoo)", "scartata"):
                             out["voided"] += 1
                         continue
@@ -399,9 +397,7 @@ def apply_snapshot(session, snap: Dict[str, Any], now: Optional[datetime] = None
                     continue
             streak = (inv.missing_streak or 0) + 1
             if streak >= GONE_STREAK:
-                reason = ("non più esistente in Odoo" if move is None
-                          else "non più confermata in Odoo (riportata in bozza o annullata)")
-                if _void_invoice(session, inv, reason):
+                if _void_invoice(session, inv, "non più confermata in Odoo (riportata in bozza o annullata)"):
                     out["voided"] += 1
             else:
                 inv.missing_streak = streak
